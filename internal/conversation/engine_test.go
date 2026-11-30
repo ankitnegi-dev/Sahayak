@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/llm"
+	"github.com/ankitnegi-dev/Sahayak/internal/safety"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
@@ -957,10 +958,10 @@ func TestApproval_ChildOfParentACannotApproveParentB(t *testing.T) {
 	childA := testUser(t, pool, "+91980000003", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childA, parentA)
 
-	engineA := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, &approvalSafetyChecker{}, &FakeNotifier{}, nil)
+	engineA := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig()), &FakeNotifier{}, nil)
 
 	// Parent A requests a booking that needs approval.
-	engineA.Handle(ctx, parentA, "ghar se mandir jaana hai")
+	engineA.Handle(ctx, parentA, "ghar se IGI Airport Terminal 3")
 	// Find the approval code.
 	var code string
 	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentA).Scan(&code)
@@ -968,8 +969,8 @@ func TestApproval_ChildOfParentACannotApproveParentB(t *testing.T) {
 
 	// Child of parent A tries to approve parent B's (nonexistent) approval.
 	// Actually, let's create an approval for parent B first.
-	engineB := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, &approvalSafetyChecker{}, &FakeNotifier{}, nil)
-	engineB.Handle(ctx, parentB, "ghar se mandir jaana hai")
+	engineB := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig()), &FakeNotifier{}, nil)
+	engineB.Handle(ctx, parentB, "ghar se IGI Airport Terminal 3")
 	var codeB string
 	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentB).Scan(&codeB)
 
@@ -987,10 +988,10 @@ func TestApproval_DestinationChangedAfterApprovalVoidsIt(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, &approvalSafetyChecker{}, &FakeNotifier{}, nil)
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig()), &FakeNotifier{}, nil)
 
 	// Request with saved places -> triggers approval via safety checker.
-	engine.Handle(ctx, parentID, "ghar se mandir jaana hai")
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
 	var code string
 	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
 
@@ -998,7 +999,7 @@ func TestApproval_DestinationChangedAfterApprovalVoidsIt(t *testing.T) {
 	engine.DecideApproval(ctx, childID, code, true)
 
 	// Parent changes destination.
-	engine.Handle(ctx, parentID, "ghar se mandir jaana hai")
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
 
 	// Parent says "haan" -> should NOT book because approval snapshot doesn't match.
 	reply, err := engine.Handle(ctx, parentID, "haan")
@@ -1019,11 +1020,11 @@ func TestApproval_ParentMessageDuringAwaitingApproval(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	safetyChecker := &approvalSafetyChecker{}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
 
-	// Request with saved places -> triggers approval.
-	engine.Handle(ctx, parentID, "ghar se mandir jaana hai")
+	// Request with unsaved destination -> triggers approval.
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
 
 	// Parent sends another message while awaiting approval.
 	reply, err := engine.Handle(ctx, parentID, "kya hua")
@@ -1046,11 +1047,11 @@ func TestApproval_ExpiresAfter15Minutes(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
 	clock := &fakeClock{now: time.Now()}
-	// Use a safety checker that always needs approval.
-	safetyChecker := &approvalSafetyChecker{}
+	// Use the real safety checker.
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, clock)
 
-	engine.Handle(ctx, parentID, "ghar se mandir jaana hai")
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
 	var st string
 	var ctxJSON []byte
 	pool.QueryRow(ctx, "SELECT state, context FROM conversations WHERE user_id = $1", parentID).Scan(&st, &ctxJSON)
@@ -1133,10 +1134,10 @@ func TestApproval_AuditRows(t *testing.T) {
 	childID := testUser(t, pool, "+919876543210", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, &approvalSafetyChecker{}, &FakeNotifier{}, nil)
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig()), &FakeNotifier{}, nil)
 
 	// Request with saved places -> triggers approval via safety checker.
-	engine.Handle(ctx, parentID, "ghar se mandir jaana hai")
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
 
 	var count int
 	pool.QueryRow(ctx, "SELECT count(*) FROM audit_log WHERE action = 'safety_needs_approval' AND entity_id = $1", parentID).Scan(&count)
@@ -1156,21 +1157,21 @@ func TestApproval_AuditRows(t *testing.T) {
 // approvalSafetyChecker returns NeedsApproval for unknown destinations.
 type approvalSafetyChecker struct{}
 
-func (approvalSafetyChecker) Check(ctx context.Context, req SafetyRequest) SafetyDecision {
+func (approvalSafetyChecker) Check(ctx context.Context, req safety.SafetyRequest) safety.SafetyDecision {
 	// If a valid approved approval is provided, allow.
 	if req.Approval != nil && req.Approval.Status == "approved" && req.Approval.Pickup == req.Pickup && req.Approval.Drop == req.Drop && req.Approval.RequestID == req.RequestID {
 		// Check expiry.
 		if req.Now.Before(req.Approval.ExpiresAt) || req.Now.Equal(req.Approval.ExpiresAt) {
-			return SafetyDecision{Type: SafetyAllow}
+			return safety.SafetyDecision{Type: safety.SafetyAllow}
 		}
 	}
-	return SafetyDecision{Type: SafetyNeedsApproval, Reason: "unknown_destination"}
+	return safety.SafetyDecision{Type: safety.SafetyNeedsApproval, Reason: "unknown_destination"}
 }
 
 // killSwitchSafety checks the kill switch from the database.
 type killSwitchSafety struct{}
 
-func (killSwitchSafety) Check(ctx context.Context, req SafetyRequest) SafetyDecision {
+func (killSwitchSafety) Check(ctx context.Context, req safety.SafetyRequest) safety.SafetyDecision {
 	// Check if kill switch is on for this user.
 	// We use the store directly, but since we don't have store access here,
 	// we'll just check the database.
@@ -1179,9 +1180,9 @@ func (killSwitchSafety) Check(ctx context.Context, req SafetyRequest) SafetyDeci
 	var ks bool
 	pool.QueryRow(ctx, "SELECT COALESCE((SELECT kill_switch FROM limits WHERE user_id = $1), false)", req.UserID).Scan(&ks)
 	if ks {
-		return SafetyDecision{Type: SafetyDeny, Reason: "kill_switch"}
+		return safety.SafetyDecision{Type: safety.SafetyDeny, Reason: "kill_switch"}
 	}
-	return SafetyDecision{Type: SafetyAllow}
+	return safety.SafetyDecision{Type: safety.SafetyAllow}
 }
 
 func TestEngine_EndToEndFreeTextAddress(t *testing.T) {
@@ -1193,7 +1194,7 @@ func TestEngine_EndToEndFreeTextAddress(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	safetyChecker := &approvalSafetyChecker{}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
 
 	// Request with unsaved destination -> needs approval.

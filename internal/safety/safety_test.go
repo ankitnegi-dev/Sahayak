@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
@@ -54,12 +53,12 @@ func TestSafety_KillSwitch(t *testing.T) {
 	// Set kill switch on.
 	pool.Exec(ctx, "INSERT INTO limits (user_id, kill_switch) VALUES ($1, true)", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
 		Now: time.Now(),
 	})
-	require.Equal(t, conversation.SafetyDeny, decision.Type)
+	require.Equal(t, SafetyDeny, decision.Type)
 	require.Equal(t, "kill_switch", decision.Reason)
 }
 
@@ -71,11 +70,11 @@ func TestSafety_AllowedHours(t *testing.T) {
 
 	pool.Exec(ctx, "INSERT INTO limits (user_id, allowed_hours_start, allowed_hours_end) VALUES ($1, 6, 22)", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	// Within hours (10:00) -> allow (assuming other rules pass).
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
 		Now: now,
 	})
@@ -85,11 +84,11 @@ func TestSafety_AllowedHours(t *testing.T) {
 
 	// Outside hours (23:00) -> needs approval.
 	now2 := time.Date(2026, 1, 15, 23, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
-	decision2 := checker.Check(ctx, conversation.SafetyRequest{
+	decision2 := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
 		Now: now2,
 	})
-	require.Equal(t, conversation.SafetyNeedsApproval, decision2.Type)
+	require.Equal(t, SafetyNeedsApproval, decision2.Type)
 	require.Equal(t, "outside_hours", decision2.Reason)
 }
 
@@ -104,22 +103,22 @@ func TestSafety_PerRideCap(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	// Exactly at cap -> allowed.
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 50000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyAllow, decision.Type)
+	require.Equal(t, SafetyAllow, decision.Type)
 
 	// One paisa over -> denied.
-	decision2 := checker.Check(ctx, conversation.SafetyRequest{
+	decision2 := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 50001,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyDeny, decision2.Type)
+	require.Equal(t, SafetyDeny, decision2.Type)
 	require.Equal(t, "per_ride_cap", decision2.Reason)
 }
 
@@ -136,22 +135,22 @@ func TestSafety_DailyCap(t *testing.T) {
 	// Add an existing order today.
 	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key) VALUES ($1, 'ride', 'completed', 60000, 'k1')", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
 	// 60000 + 30000 = 90000 <= 100000 -> allowed.
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 30000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyAllow, decision.Type)
+	require.Equal(t, SafetyAllow, decision.Type)
 
 	// 60000 + 50000 = 110000 > 100000 -> denied.
-	decision2 := checker.Check(ctx, conversation.SafetyRequest{
+	decision2 := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 50000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyDeny, decision2.Type)
+	require.Equal(t, SafetyDeny, decision2.Type)
 	require.Equal(t, "daily_cap", decision2.Reason)
 }
 
@@ -169,15 +168,15 @@ func TestSafety_DailyCapExcludesCancelledFailed(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key) VALUES ($1, 'ride', 'cancelled', 80000, 'k1')", userID)
 	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key) VALUES ($1, 'ride', 'failed', 80000, 'k2')", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
 	// Only 0 spent (cancelled+failed excluded), so 50000 should be allowed.
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 50000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyAllow, decision.Type)
+	require.Equal(t, SafetyAllow, decision.Type)
 }
 
 func TestSafety_UnsavedDestination(t *testing.T) {
@@ -189,15 +188,15 @@ func TestSafety_UnsavedDestination(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO limits (user_id) VALUES ($1)", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
 	// "airport" is not a saved place -> needs approval.
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "airport", FarePaise: 10000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyNeedsApproval, decision.Type)
+	require.Equal(t, SafetyNeedsApproval, decision.Type)
 	require.Equal(t, "unknown_destination", decision.Reason)
 }
 
@@ -208,25 +207,25 @@ func TestSafety_MissingLimitsDefaults(t *testing.T) {
 	userID := mustCreateUser(t, pool, "+91980000007", "parent")
 
 	// No limits row. Should use defaults.
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
 	// Default per-ride cap is 50000. 60000 should be denied.
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 60000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyDeny, decision.Type)
+	require.Equal(t, SafetyDeny, decision.Type)
 	require.Equal(t, "per_ride_cap", decision.Reason)
 }
 
 func TestSafety_FailClosed(t *testing.T) {
 	// A nil store should cause a deny, not a panic or allow.
-	checker := NewChecker(nil, conversation.RealClock{}, DefaultConfig())
-	decision := checker.Check(context.Background(), conversation.SafetyRequest{
+	checker := NewChecker(nil, RealClock{}, DefaultConfig())
+	decision := checker.Check(context.Background(), SafetyRequest{
 		UserID: "nonexistent", Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
 	})
-	require.Equal(t, conversation.SafetyDeny, decision.Type)
+	require.Equal(t, SafetyDeny, decision.Type)
 	require.Equal(t, "safety_check_failed", decision.Reason)
 }
 
@@ -241,23 +240,23 @@ func TestSafety_CrossMidnightHours(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	// 23:00 should be allowed (within 22-6).
 	now := time.Date(2026, 1, 15, 23, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyAllow, decision.Type)
+	require.Equal(t, SafetyAllow, decision.Type)
 
 	// 12:00 should need approval (outside 22-6).
 	now2 := time.Date(2026, 1, 15, 12, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
-	decision2 := checker.Check(ctx, conversation.SafetyRequest{
+	decision2 := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
 		Now: now2,
 	})
-	require.Equal(t, conversation.SafetyNeedsApproval, decision2.Type)
+	require.Equal(t, SafetyNeedsApproval, decision2.Type)
 	require.Equal(t, "outside_hours", decision2.Reason)
 }
 
@@ -272,14 +271,14 @@ func TestSafety_EqualHoursNoRestriction(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	now := time.Date(2026, 1, 15, 3, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyAllow, decision.Type)
+	require.Equal(t, SafetyAllow, decision.Type)
 }
 
 func TestSafety_UnknownFareSkipsPerRideCap(t *testing.T) {
@@ -292,11 +291,11 @@ func TestSafety_UnknownFareSkipsPerRideCap(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
 	// Fare unknown (0) -> skip per-ride cap, but daily booking count check applies.
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 0,
 		Now: now,
 	})
@@ -315,13 +314,13 @@ func TestSafety_UnsavedDestinationNeedsApproval(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO limits (user_id) VALUES ($1)", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
 
-	checker := NewChecker(store.NewStore(pool), conversation.RealClock{}, DefaultConfig())
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
-	decision := checker.Check(ctx, conversation.SafetyRequest{
+	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "unknown_place", FarePaise: 10000,
 		Now: now,
 	})
-	require.Equal(t, conversation.SafetyNeedsApproval, decision.Type)
+	require.Equal(t, SafetyNeedsApproval, decision.Type)
 	require.Equal(t, "unknown_destination", decision.Reason)
 }

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -39,28 +38,28 @@ func DefaultConfig() Config {
 	}
 }
 
-// Checker implements conversation.SafetyChecker.
+// Checker implements SafetyChecker.
 type Checker struct {
 	store  *store.Store
-	clock  conversation.Clock
+	clock  Clock
 	config Config
 }
 
 // NewChecker returns a safety checker.
-func NewChecker(s *store.Store, clock conversation.Clock, cfg Config) *Checker {
+func NewChecker(s *store.Store, clock Clock, cfg Config) *Checker {
 	if clock == nil {
-		clock = conversation.RealClock{}
+		clock = RealClock{}
 	}
 	return &Checker{store: s, clock: clock, config: cfg}
 }
 
 // compile-time assertion.
-var _ conversation.SafetyChecker = (*Checker)(nil)
+var _ SafetyChecker = (*Checker)(nil)
 
-// Check implements conversation.SafetyChecker.
-func (c *Checker) Check(ctx context.Context, req conversation.SafetyRequest) conversation.SafetyDecision {
+// Check implements SafetyChecker.
+func (c *Checker) Check(ctx context.Context, req SafetyRequest) SafetyDecision {
 	if c.store == nil {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "safety_check_failed"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
 
 	now := req.Now
@@ -71,19 +70,19 @@ func (c *Checker) Check(ctx context.Context, req conversation.SafetyRequest) con
 	// Load limits with defaults.
 	limits, err := c.loadLimits(ctx, req.UserID)
 	if err != nil {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "safety_check_failed"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
 
 	// Load saved places.
 	places, err := c.store.Queries().ListSavedPlaces(ctx, store.PgtypeUUID(req.UserID))
 	if err != nil {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "safety_check_failed"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
 
 	// Load user's family links.
 	links, err := c.store.Queries().ListFamilyLinks(ctx, store.PgtypeUUID(req.UserID))
 	if err != nil {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "safety_check_failed"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
 	_ = links
 
@@ -94,7 +93,7 @@ func (c *Checker) Check(ctx context.Context, req conversation.SafetyRequest) con
 		CreatedAt: pgtype.Timestamptz{Time: istStart, Valid: true},
 	})
 	if err != nil {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "safety_check_failed"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
 
 	// Load today's booking count.
@@ -103,7 +102,7 @@ func (c *Checker) Check(ctx context.Context, req conversation.SafetyRequest) con
 		CreatedAt: pgtype.Timestamptz{Time: istStart, Valid: true},
 	})
 	if err != nil {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "safety_check_failed"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
 
 	// Load recent booking attempts (last 10 minutes).
@@ -112,7 +111,7 @@ func (c *Checker) Check(ctx context.Context, req conversation.SafetyRequest) con
 		Column2: "10",
 	})
 	if err != nil {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "safety_check_failed"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
 
 	// Check if destination is a saved place.
@@ -123,7 +122,7 @@ func (c *Checker) Check(ctx context.Context, req conversation.SafetyRequest) con
 
 	// a) Kill switch.
 	if limits.KillSwitch {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "kill_switch"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "kill_switch"}
 	}
 
 	// Helper: check if the approval is valid for a given reason.
@@ -147,42 +146,42 @@ func (c *Checker) Check(ctx context.Context, req conversation.SafetyRequest) con
 	// b) Allowed hours (IST).
 	if !withinAllowedHours(now, limits.AllowedHoursStart, limits.AllowedHoursEnd) {
 		if !approvalValid("outside_hours") {
-			return conversation.SafetyDecision{Type: conversation.SafetyNeedsApproval, Reason: "outside_hours"}
+			return SafetyDecision{Type: SafetyNeedsApproval, Reason: "outside_hours"}
 		}
 	}
 
 	// c) Per-ride cap (only if fare known). Deny, never overridden.
 	if req.FarePaise > 0 && req.FarePaise > limits.PerRideCapPaise {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "per_ride_cap"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "per_ride_cap"}
 	}
 
 	// d) Daily cap. Deny, never overridden.
 	if req.FarePaise > 0 && todaySpend+req.FarePaise > limits.DailyCapPaise {
-		return conversation.SafetyDecision{Type: conversation.SafetyDeny, Reason: "daily_cap"}
+		return SafetyDecision{Type: SafetyDeny, Reason: "daily_cap"}
 	}
 
 	// e) Daily booking count (covers unknown fares).
 	if todayBookings >= int64(c.config.MaxDailyBookings) {
 		if !approvalValid("too_many_bookings") {
-			return conversation.SafetyDecision{Type: conversation.SafetyNeedsApproval, Reason: "too_many_bookings"}
+			return SafetyDecision{Type: SafetyNeedsApproval, Reason: "too_many_bookings"}
 		}
 	}
 
 	// f) Unsaved destination.
 	if !isSaved {
 		if !approvalValid("unknown_destination") {
-			return conversation.SafetyDecision{Type: conversation.SafetyNeedsApproval, Reason: "unknown_destination"}
+			return SafetyDecision{Type: SafetyNeedsApproval, Reason: "unknown_destination"}
 		}
 	}
 
 	// g) Rapid repeats.
 	if recentAttempts >= int64(c.config.RapidBookingThreshold) {
 		if !approvalValid("rapid_bookings") {
-			return conversation.SafetyDecision{Type: conversation.SafetyNeedsApproval, Reason: "rapid_bookings"}
+			return SafetyDecision{Type: SafetyNeedsApproval, Reason: "rapid_bookings"}
 		}
 	}
 
-	return conversation.SafetyDecision{Type: conversation.SafetyAllow}
+	return SafetyDecision{Type: SafetyAllow}
 }
 
 func (c *Checker) loadLimits(ctx context.Context, userID string) (store.Limit, error) {

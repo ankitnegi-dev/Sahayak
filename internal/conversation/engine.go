@@ -13,6 +13,7 @@ import (
 
 	"github.com/ankitnegi-dev/Sahayak/internal/conversation/replies"
 	"github.com/ankitnegi-dev/Sahayak/internal/llm"
+	"github.com/ankitnegi-dev/Sahayak/internal/safety"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -29,18 +30,18 @@ type Engine struct {
 	store     *store.Store
 	extractor llm.Extractor
 	booker    Booker
-	safety    SafetyChecker
+	safety    safety.SafetyChecker
 	notifier  Notifier
-	clock     Clock
+	clock     safety.Clock
 }
 
 // NewEngine returns an Engine with the given collaborators.
-func NewEngine(s *store.Store, extractor llm.Extractor, booker Booker, safety SafetyChecker, notifier Notifier, clock Clock) *Engine {
+func NewEngine(s *store.Store, extractor llm.Extractor, booker Booker, safetyChecker safety.SafetyChecker, notifier Notifier, clock safety.Clock) *Engine {
 	if clock == nil {
-		clock = RealClock{}
+		clock = safety.RealClock{}
 	}
-	if safety == nil {
-		safety = PermissiveSafety{}
+	if safetyChecker == nil {
+		safetyChecker = PermissiveSafety{}
 	}
 	if notifier == nil {
 		notifier = &FakeNotifier{}
@@ -49,7 +50,7 @@ func NewEngine(s *store.Store, extractor llm.Extractor, booker Booker, safety Sa
 		store:     s,
 		extractor: extractor,
 		booker:    booker,
-		safety:    safety,
+		safety:    safetyChecker,
 		notifier:  notifier,
 		clock:     clock,
 	}
@@ -330,7 +331,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 				approval = a
 			}
 
-			decision := e.safety.Check(ctx, SafetyRequest{
+			decision := e.safety.Check(ctx, safety.SafetyRequest{
 				UserID:       userID,
 				Pickup:       cc.Pickup,
 				Drop:         cc.Drop,
@@ -342,7 +343,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			})
 
 			switch decision.Type {
-			case SafetyDeny:
+			case safety.SafetyDeny:
 				nextState = StateIdle
 				replyText = replies.RenderSafetyDeny(lang, decision.Reason)
 				cc.RequestID = ""
@@ -355,7 +356,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 				}); auditErr != nil {
 					return fmt.Errorf("append audit: %w", auditErr)
 				}
-			case SafetyNeedsApproval:
+			case safety.SafetyNeedsApproval:
 				// At booking time, NeedsApproval is treated as deny.
 				// The approval was already obtained; if conditions changed,
 				// the booking is denied.
@@ -559,7 +560,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			// Safety check when request becomes complete (both places resolved).
 			// This runs BEFORE showing the confirmation message.
 			if nextState == StateAwaitingConfirmation {
-				decision := e.safety.Check(ctx, SafetyRequest{
+				decision := e.safety.Check(ctx, safety.SafetyRequest{
 					UserID:       userID,
 					Pickup:       cc.Pickup,
 					Drop:         cc.Drop,
@@ -568,7 +569,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 					Now:          now,
 				})
 				switch decision.Type {
-				case SafetyDeny:
+				case safety.SafetyDeny:
 					nextState = StateIdle
 					replyText = replies.RenderSafetyDeny(lang, decision.Reason)
 					cc.RequestID = ""
@@ -581,7 +582,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 					}); auditErr != nil {
 						return fmt.Errorf("append audit: %w", auditErr)
 					}
-				case SafetyNeedsApproval:
+				case safety.SafetyNeedsApproval:
 					// Create approval row.
 					childID := ActiveFamilyChild(ctx, q, userID)
 					if childID == "" {

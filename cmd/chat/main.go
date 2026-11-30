@@ -108,7 +108,7 @@ func run() error {
 	}
 
 	store := store.NewStore(pool)
-	safetyChecker := safety.NewChecker(store, conversation.RealClock{}, safety.DefaultConfig())
+	safetyChecker := safety.NewChecker(store, safety.RealClock{}, safety.DefaultConfig())
 	engine := conversation.NewEngine(store, extractor, &conversation.FakeBooker{}, safetyChecker, &conversation.FakeNotifier{}, nil)
 
 	fmt.Printf("Test user created: %s\n", userID)

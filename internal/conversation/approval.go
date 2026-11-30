@@ -4,26 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
 
+	"github.com/ankitnegi-dev/Sahayak/internal/safety"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 )
 
-// Approval is a snapshot of a safety check that required child approval.
-type Approval struct {
-	ID        string
-	UserID    string
-	ChildID   string
-	Reason    string
-	Status    string
-	ShortCode string
-	Pickup    string
-	Drop      string
-	RequestID string
-	CreatedAt time.Time
-	ExpiresAt time.Time
-	DecidedAt *time.Time
-}
+// Approval is an alias for safety.Approval.
+type Approval = safety.Approval
 
 // DecideApproval processes an approval decision from a child.
 func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, approve bool) (Approval, error) {
