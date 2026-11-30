@@ -101,7 +101,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		// Timeout check for collecting states.
 		if IsTimedOut(State(convo.State), cc.LastPromptAt, now) {
 			convo.State = string(StateIdle)
-			cc = ConversationContext{}
+			cc = ConversationContext{TimedOut: true}
 		}
 
 		// Active ride timeout: move to idle after 3 hours.
@@ -495,8 +495,16 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			replyText = replies.RenderAlreadyBooked(lang)
 		}
 
+		// Handle timeout: if the conversation was reset due to idle timeout,
+		// a late "haan" (or any confirm with nothing pending) gets a timeout reply.
+		if cc.TimedOut && intent.Action == llm.ActionConfirm && replyText == "" {
+			nextState = StateIdle
+			replyText = replies.RenderTimeout(lang)
+			cc.TimedOut = false
+		}
+
 		// Handle confirm with nothing pending.
-		if intent.Action == llm.ActionConfirm && state != StateAwaitingConfirmation && state != StateActiveRide && state != StateBooking {
+		if intent.Action == llm.ActionConfirm && state != StateAwaitingConfirmation && state != StateActiveRide && state != StateBooking && replyText == "" {
 			nextState = state
 			replyText = replies.RenderNoPendingBooking(lang)
 		}
@@ -631,6 +639,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 
 		convo.State = string(nextState)
 		cc.LastPromptAt = now
+		cc.TimedOut = false
 		convo.Context, _ = cc.Marshal()
 
 		_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{

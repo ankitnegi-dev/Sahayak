@@ -27,6 +27,10 @@ type ConversationContext struct {
 	// confirmation produces exactly one order. It is cleared on every terminal
 	// or reset path.
 	RequestID string `json:"request_id,omitempty"`
+
+	// TimedOut is set when a conversation was reset due to idle timeout.
+	// The next message gets a timeout reply instead of "no pending booking".
+	TimedOut bool `json:"timed_out,omitempty"`
 }
 
 // Marshal serialises the context to JSON for storage.
