@@ -149,8 +149,8 @@ VALUES ($1)
 ON CONFLICT (wa_message_id) DO NOTHING;
 
 -- name: CreateApproval :one
-INSERT INTO approvals (user_id, child_id, order_snapshot, reason, short_code, expires_at)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO approvals (user_id, child_id, order_snapshot, reason, short_code, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING id, user_id, child_id, order_snapshot, reason, status, short_code, created_at, expires_at, decided_at;
 
 -- name: GetApprovalByCode :one

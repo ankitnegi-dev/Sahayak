@@ -102,8 +102,8 @@ func (q *Queries) CountTodayBookings(ctx context.Context, arg CountTodayBookings
 }
 
 const createApproval = `-- name: CreateApproval :one
-INSERT INTO approvals (user_id, child_id, order_snapshot, reason, short_code, expires_at)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO approvals (user_id, child_id, order_snapshot, reason, short_code, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING id, user_id, child_id, order_snapshot, reason, status, short_code, created_at, expires_at, decided_at
 `
 
@@ -113,6 +113,7 @@ type CreateApprovalParams struct {
 	OrderSnapshot []byte             `db:"order_snapshot" json:"order_snapshot"`
 	Reason        string             `db:"reason" json:"reason"`
 	ShortCode     string             `db:"short_code" json:"short_code"`
+	CreatedAt     pgtype.Timestamptz `db:"created_at" json:"created_at"`
 	ExpiresAt     pgtype.Timestamptz `db:"expires_at" json:"expires_at"`
 }
 
@@ -123,6 +124,7 @@ func (q *Queries) CreateApproval(ctx context.Context, arg CreateApprovalParams) 
 		arg.OrderSnapshot,
 		arg.Reason,
 		arg.ShortCode,
+		arg.CreatedAt,
 		arg.ExpiresAt,
 	)
 	var i Approval

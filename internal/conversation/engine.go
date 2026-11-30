@@ -607,12 +607,14 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 							OrderSnapshot: snapshot,
 							Reason:        decision.Reason,
 							ShortCode:     shortCode,
+							CreatedAt:     pgtype.Timestamptz{Time: now, Valid: true},
 							ExpiresAt:     pgtype.Timestamptz{Time: expiresAt, Valid: true},
 						})
 						if err != nil {
 							nextState = StateError
 							replyText = replies.RenderBookingFailed(lang)
 							cc.RequestID = ""
+							return fmt.Errorf("create approval: %w", err)
 						} else {
 							nextState = StateAwaitingApproval
 							replyText = replies.RenderApprovalNeeded(lang)
@@ -735,10 +737,10 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 					convo.State = string(StateError)
 					cc.RequestID = ""
 					marshaled, marshalErr := cc.Marshal()
-			if marshalErr != nil {
-				return fmt.Errorf("marshal context: %w", marshalErr)
-			}
-			convo.Context = marshaled
+					if marshalErr != nil {
+						return fmt.Errorf("marshal context: %w", marshalErr)
+					}
+					convo.Context = marshaled
 					_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 						UserID:  pgtypeUUID(userID),
 						State:   convo.State,
@@ -820,10 +822,10 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 					convo.State = string(StateActiveRide)
 					cc.RequestID = ""
 					marshaled, marshalErr := cc.Marshal()
-			if marshalErr != nil {
-				return fmt.Errorf("marshal context: %w", marshalErr)
-			}
-			convo.Context = marshaled
+					if marshalErr != nil {
+						return fmt.Errorf("marshal context: %w", marshalErr)
+					}
+					convo.Context = marshaled
 					_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 						UserID:  pgtypeUUID(userID),
 						State:   convo.State,

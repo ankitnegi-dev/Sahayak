@@ -185,7 +185,7 @@ func TestEngine_TimeoutRejected(t *testing.T) {
 		"mandir": "Temple Rd",
 	})
 
-	clock := &fakeClock{now: time.Now()}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, PermissiveSafety{}, &FakeNotifier{}, clock)
 
 	engine.Handle(ctx, userID, "ghar se mandir jaana hai")
@@ -371,7 +371,7 @@ func TestEngine_SilenceTimeout(t *testing.T) {
 		"mandir": "Temple Rd",
 	})
 
-	clock := &fakeClock{now: time.Now()}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, PermissiveSafety{}, &FakeNotifier{}, clock)
 
 	engine.Handle(ctx, userID, "ghar se mandir jaana hai")
@@ -460,7 +460,7 @@ func TestEngine_HaanAfterTimeout(t *testing.T) {
 		"mandir": "Temple Rd",
 	})
 
-	clock := &fakeClock{now: time.Now()}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, PermissiveSafety{}, &FakeNotifier{}, clock)
 
 	engine.Handle(ctx, userID, "ghar se mandir jaana hai")
@@ -485,7 +485,7 @@ func TestEngine_SameRouteTwoDays(t *testing.T) {
 		"mandir": "Temple Rd",
 	})
 
-	clock := &fakeClock{now: time.Now()}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, PermissiveSafety{}, &FakeNotifier{}, clock)
 
 	// Day 1.
@@ -881,7 +881,7 @@ func TestEngine_RequestIDClearedOnTerminalPaths(t *testing.T) {
 		"ghar":   "123 Main St",
 		"mandir": "Temple Rd",
 	})
-	clock := &fakeClock{now: time.Now()}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
 	engine3 := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, PermissiveSafety{}, &FakeNotifier{}, clock)
 	engine3.Handle(ctx, userID3, "ghar se mandir jaana hai")
 	clock.now = clock.now.Add(11 * time.Minute)
@@ -958,7 +958,7 @@ func TestApproval_ChildOfParentACannotApproveParentB(t *testing.T) {
 	childA := testUser(t, pool, "+91980000003", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childA, parentA)
 
-	engineA := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig()), &FakeNotifier{}, nil)
+	engineA := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig()), &FakeNotifier{}, nil)
 
 	// Parent A requests a booking that needs approval.
 	engineA.Handle(ctx, parentA, "ghar se IGI Airport Terminal 3")
@@ -969,7 +969,7 @@ func TestApproval_ChildOfParentACannotApproveParentB(t *testing.T) {
 
 	// Child of parent A tries to approve parent B's (nonexistent) approval.
 	// Actually, let's create an approval for parent B first.
-	engineB := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig()), &FakeNotifier{}, nil)
+	engineB := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig()), &FakeNotifier{}, nil)
 	engineB.Handle(ctx, parentB, "ghar se IGI Airport Terminal 3")
 	var codeB string
 	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentB).Scan(&codeB)
@@ -988,7 +988,7 @@ func TestApproval_DestinationChangedAfterApprovalVoidsIt(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig()), &FakeNotifier{}, nil)
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig()), &FakeNotifier{}, nil)
 
 	// Request with saved places -> triggers approval via safety checker.
 	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
@@ -1020,7 +1020,7 @@ func TestApproval_ParentMessageDuringAwaitingApproval(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
 
 	// Request with unsaved destination -> triggers approval.
@@ -1046,7 +1046,7 @@ func TestApproval_ExpiresAfter15Minutes(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	clock := &fakeClock{now: time.Now()}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
 	// Use the real safety checker.
 	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, clock)
@@ -1134,7 +1134,7 @@ func TestApproval_AuditRows(t *testing.T) {
 	childID := testUser(t, pool, "+919876543210", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig()), &FakeNotifier{}, nil)
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig()), &FakeNotifier{}, nil)
 
 	// Request with saved places -> triggers approval via safety checker.
 	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
@@ -1152,20 +1152,6 @@ func TestApproval_AuditRows(t *testing.T) {
 	// entity_id is the approval ID, not the code. Let me check differently.
 	pool.QueryRow(ctx, "SELECT count(*) FROM audit_log WHERE action = 'approval_decided'").Scan(&count)
 	require.GreaterOrEqual(t, count, 1, "approval_decided audit row should exist")
-}
-
-// approvalSafetyChecker returns NeedsApproval for unknown destinations.
-type approvalSafetyChecker struct{}
-
-func (approvalSafetyChecker) Check(ctx context.Context, req safety.SafetyRequest) safety.SafetyDecision {
-	// If a valid approved approval is provided, allow.
-	if req.Approval != nil && req.Approval.Status == "approved" && req.Approval.Pickup == req.Pickup && req.Approval.Drop == req.Drop && req.Approval.RequestID == req.RequestID {
-		// Check expiry.
-		if req.Now.Before(req.Approval.ExpiresAt) || req.Now.Equal(req.Approval.ExpiresAt) {
-			return safety.SafetyDecision{Type: safety.SafetyAllow}
-		}
-	}
-	return safety.SafetyDecision{Type: safety.SafetyNeedsApproval, Reason: "unknown_destination"}
 }
 
 // killSwitchSafety checks the kill switch from the database.
@@ -1194,7 +1180,7 @@ func TestEngine_EndToEndFreeTextAddress(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
 
 	// Request with unsaved destination -> needs approval.
@@ -1339,7 +1325,7 @@ func TestApproval_PersistenceAfterApprove(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
 	notifier := &FakeNotifier{}
-	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, notifier, nil)
 
 	// Request with unsaved destination -> triggers approval.
@@ -1378,7 +1364,7 @@ func TestApproval_ParentCannotApprove(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
 
 	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
@@ -1403,7 +1389,7 @@ func TestApproval_UnlinkedUserCannotApprove(t *testing.T) {
 
 	unlinkedID := testUser(t, pool, "+91980000099", map[string]string{})
 
-	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
 
 	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
@@ -1431,7 +1417,7 @@ func TestApproval_RevokedLinkCannotApprove(t *testing.T) {
 	// Revoked link for revokedID.
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'revoked')", revokedID, parentID)
 
-	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
 
 	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
@@ -1454,7 +1440,7 @@ func TestApproval_KillSwitchAfterApprovalDenies(t *testing.T) {
 	childID := testUser(t, pool, "+91980000002", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}, safety.DefaultConfig())
 	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
 
 	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
@@ -1477,6 +1463,7 @@ func TestApproval_KillSwitchAfterApprovalDenies(t *testing.T) {
 	pool.QueryRow(ctx, "SELECT count(*) FROM orders WHERE user_id = $1", parentID).Scan(&count)
 	require.Equal(t, 0, count, "kill switch should prevent booking")
 }
+
 // fakeClock is an injectable clock for tests.
 type fakeClock struct {
 	now time.Time
