@@ -107,13 +107,15 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		// Active ride timeout: move to idle after 3 hours.
 		if State(convo.State) == StateActiveRide && !cc.LastPromptAt.IsZero() && now.Sub(cc.LastPromptAt) > ActiveRideTimeout {
 			convo.State = string(StateIdle)
-			_, _ = q.AppendAudit(ctx, store.AppendAuditParams{
+			if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 				Actor:      userID,
 				Action:     "active_ride_timeout",
 				EntityType: pgtypeText("conversation"),
 				EntityID:   pgtypeText(userID),
 				Details:    []byte("{}"),
-			})
+			}); auditErr != nil {
+				return fmt.Errorf("append audit: %w", auditErr)
+			}
 			cc = ConversationContext{}
 		}
 
@@ -167,19 +169,27 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			replyText = replies.RenderAlreadyBooked(lang)
 			convo.State = string(nextState)
 			cc.LastPromptAt = now
-			convo.Context, _ = cc.Marshal()
-			_, _ = q.UpsertConversation(ctx, store.UpsertConversationParams{
+			marshaled, marshalErr := cc.Marshal()
+			if marshalErr != nil {
+				return fmt.Errorf("marshal context: %w", marshalErr)
+			}
+			convo.Context = marshaled
+			if _, upsertErr := q.UpsertConversation(ctx, store.UpsertConversationParams{
 				UserID:  pgtypeUUID(userID),
 				State:   convo.State,
 				Context: convo.Context,
-			})
-			_, _ = q.AppendAudit(ctx, store.AppendAuditParams{
+			}); upsertErr != nil {
+				return fmt.Errorf("upsert conversation: %w", upsertErr)
+			}
+			if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 				Actor:      userID,
 				Action:     "message_handled",
 				EntityType: pgtypeText("conversation"),
 				EntityID:   pgtypeText(userID),
 				Details:    []byte("{}"),
-			})
+			}); auditErr != nil {
+				return fmt.Errorf("append audit: %w", auditErr)
+			}
 			reply = Reply{Text: replyText}
 			return nil
 		}
@@ -336,13 +346,15 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 				nextState = StateIdle
 				replyText = replies.RenderSafetyDeny(lang, decision.Reason)
 				cc.RequestID = ""
-				_, _ = q.AppendAudit(ctx, store.AppendAuditParams{
+				if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 					Actor:      userID,
 					Action:     "safety_deny_at_booking",
 					EntityType: pgtypeText("conversation"),
 					EntityID:   pgtypeText(userID),
 					Details:    []byte(`{"reason":"` + decision.Reason + `"}`),
-				})
+				}); auditErr != nil {
+					return fmt.Errorf("append audit: %w", auditErr)
+				}
 			case SafetyNeedsApproval:
 				// At booking time, NeedsApproval is treated as deny.
 				// The approval was already obtained; if conditions changed,
@@ -350,13 +362,15 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 				nextState = StateIdle
 				replyText = replies.RenderSafetyDeny(lang, decision.Reason)
 				cc.RequestID = ""
-				_, _ = q.AppendAudit(ctx, store.AppendAuditParams{
+				if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 					Actor:      userID,
 					Action:     "safety_deny_at_booking",
 					EntityType: pgtypeText("conversation"),
 					EntityID:   pgtypeText(userID),
 					Details:    []byte(`{"reason":"` + decision.Reason + `"}`),
-				})
+				}); auditErr != nil {
+					return fmt.Errorf("append audit: %w", auditErr)
+				}
 			default:
 				// Allow: proceed to booking.
 				// Generate request ID if not already set.

@@ -39,20 +39,28 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 		// Check expiry.
 		if row.Status == "pending" && row.ExpiresAt.Time.Before(now) {
 			// Update in a committed transaction before returning error.
-			e.store.WithTx(ctx, func(q *store.Queries) error {
-				_ = q.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
+			_ = e.store.WithTx(ctx, func(q2 *store.Queries) error {
+				if err := q2.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
 					ID:     row.ID,
 					Status: "expired",
-				})
-				convo, err := q.GetConversationForUpdate(ctx, row.UserID)
-				if err == nil && convo.UserID.Valid {
+				}); err != nil {
+					return fmt.Errorf("update approval expired: %w", err)
+				}
+				convo, err := q2.GetConversationForUpdate(ctx, row.UserID)
+				if err == nil {
 					convo.State = string(StateIdle)
-					convo.Context, _ = (ConversationContext{}).Marshal()
-					q.UpsertConversation(ctx, store.UpsertConversationParams{
+					marshaled, marshalErr := (ConversationContext{}).Marshal()
+					if marshalErr != nil {
+						return fmt.Errorf("marshal context: %w", marshalErr)
+					}
+					convo.Context = marshaled
+					if _, upsertErr := q2.UpsertConversation(ctx, store.UpsertConversationParams{
 						UserID:  row.UserID,
 						State:   convo.State,
 						Context: convo.Context,
-					})
+					}); upsertErr != nil {
+						return fmt.Errorf("update conversation: %w", upsertErr)
+					}
 				}
 				return nil
 			})
@@ -125,7 +133,11 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 			if snapshotDrop != "" {
 				cc.Drop = snapshotDrop
 			}
-			convo.Context, _ = cc.Marshal()
+			marshaled, marshalErr := cc.Marshal()
+			if marshalErr != nil {
+				return fmt.Errorf("marshal context: %w", marshalErr)
+			}
+			convo.Context = marshaled
 			_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 				UserID:  row.UserID,
 				State:   convo.State,
@@ -143,7 +155,8 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 				return fmt.Errorf("load conversation: %w", err)
 			}
 			convo.State = string(StateIdle)
-			convo.Context, _ = (ConversationContext{}).Marshal()
+			marshaled2, _ := (ConversationContext{}).Marshal()
+			convo.Context = marshaled2
 			_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 				UserID:  row.UserID,
 				State:   convo.State,
