@@ -1329,6 +1329,154 @@ func TestFakeExtractor_RegressionTable(t *testing.T) {
 	}
 }
 
+func TestApproval_PersistenceAfterApprove(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	notifier := &FakeNotifier{}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, notifier, nil)
+
+	// Request with unsaved destination -> triggers approval.
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// Child approves.
+	approval, err := engine.DecideApproval(ctx, childID, code, true)
+	require.NoError(t, err)
+	require.Equal(t, "approved", approval.Status)
+
+	// Assert approvals row is approved with decided_at set.
+	var status string
+	var decidedAt *time.Time
+	pool.QueryRow(ctx, "SELECT status, decided_at FROM approvals WHERE short_code = $1", code).Scan(&status, &decidedAt)
+	require.Equal(t, "approved", status)
+	require.NotNil(t, decidedAt)
+
+	// Assert conversation state is awaiting_confirmation.
+	var state string
+	pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state)
+	require.Equal(t, "awaiting_confirmation", state)
+
+	// Assert parent received a notification (will be added in Step 2).
+	// For now, just check the row and state.
+}
+func TestApproval_ParentCannotApprove(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// Parent tries to approve their own request -> should fail.
+	_, err := engine.DecideApproval(ctx, parentID, code, true)
+	require.Error(t, err)
+}
+
+func TestApproval_UnlinkedUserCannotApprove(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	unlinkedID := testUser(t, pool, "+91980000099", map[string]string{})
+
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// Unlinked user tries to approve -> should fail.
+	_, err := engine.DecideApproval(ctx, unlinkedID, code, true)
+	require.Error(t, err)
+}
+
+func TestApproval_RevokedLinkCannotApprove(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	// Active link first so approval is created.
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	revokedID := testUser(t, pool, "+91980000003", map[string]string{})
+	// Revoked link for revokedID.
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'revoked')", revokedID, parentID)
+
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// Revoked link user tries to approve -> should fail.
+	_, err := engine.DecideApproval(ctx, revokedID, code, true)
+	require.Error(t, err)
+}
+
+func TestApproval_KillSwitchAfterApprovalDenies(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	safetyChecker := safety.NewChecker(store.NewStore(pool), &fakeClock{now: time.Now()}, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, nil)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	engine.DecideApproval(ctx, childID, code, true)
+
+	// Turn on kill switch.
+	pool.Exec(ctx, "INSERT INTO limits (user_id, kill_switch) VALUES ($1, true) ON CONFLICT (user_id) DO UPDATE SET kill_switch = true", parentID)
+
+	// Parent says "haan" -> should be denied (kill switch).
+	reply, err := engine.Handle(ctx, parentID, "haan")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "band kar di")
+
+	var count int
+	pool.QueryRow(ctx, "SELECT count(*) FROM orders WHERE user_id = $1", parentID).Scan(&count)
+	require.Equal(t, 0, count, "kill switch should prevent booking")
+}
 // fakeClock is an injectable clock for tests.
 type fakeClock struct {
 	now time.Time

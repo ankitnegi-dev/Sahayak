@@ -265,7 +265,11 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 				}
 			}
 			cc.LastPromptAt = now
-			convo.Context, _ = cc.Marshal()
+			marshaled, marshalErr := cc.Marshal()
+			if marshalErr != nil {
+				return fmt.Errorf("marshal context: %w", marshalErr)
+			}
+			convo.Context = marshaled
 			_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 				UserID:  pgtypeUUID(userID),
 				State:   convo.State,
@@ -641,7 +645,11 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		convo.State = string(nextState)
 		cc.LastPromptAt = now
 		cc.TimedOut = false
-		convo.Context, _ = cc.Marshal()
+		marshaled, marshalErr := cc.Marshal()
+		if marshalErr != nil {
+			return fmt.Errorf("marshal context: %w", marshalErr)
+		}
+		convo.Context = marshaled
 
 		_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 			UserID:  pgtypeUUID(userID),
@@ -726,7 +734,11 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 					}
 					convo.State = string(StateError)
 					cc.RequestID = ""
-					convo.Context, _ = cc.Marshal()
+					marshaled, marshalErr := cc.Marshal()
+			if marshalErr != nil {
+				return fmt.Errorf("marshal context: %w", marshalErr)
+			}
+			convo.Context = marshaled
 					_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 						UserID:  pgtypeUUID(userID),
 						State:   convo.State,
@@ -807,7 +819,11 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 					}
 					convo.State = string(StateActiveRide)
 					cc.RequestID = ""
-					convo.Context, _ = cc.Marshal()
+					marshaled, marshalErr := cc.Marshal()
+			if marshalErr != nil {
+				return fmt.Errorf("marshal context: %w", marshalErr)
+			}
+			convo.Context = marshaled
 					_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 						UserID:  pgtypeUUID(userID),
 						State:   convo.State,
@@ -900,7 +916,11 @@ func isValidIntent(intent llm.Intent) bool {
 func (e *Engine) persist(ctx context.Context, q *store.Queries, userID string, convo store.Conversation, cc ConversationContext, action string, intent llm.Intent, state State) error {
 	convo.State = string(state)
 	cc.LastPromptAt = e.clock.Now()
-	convo.Context, _ = cc.Marshal()
+	marshaled, marshalErr := cc.Marshal()
+	if marshalErr != nil {
+		return fmt.Errorf("marshal context: %w", marshalErr)
+	}
+	convo.Context = marshaled
 	_, err := q.UpsertConversation(ctx, store.UpsertConversationParams{
 		UserID:  pgtypeUUID(userID),
 		State:   convo.State,

@@ -26,11 +26,12 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 		// Check expiry.
 		if row.Status == "pending" && row.ExpiresAt.Time.Before(now) {
 			// Update in a committed transaction before returning error.
-			_ = e.store.WithTx(ctx, func(q2 *store.Queries) error {
-				if err := q2.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
+			if txErr := e.store.WithTx(ctx, func(q2 *store.Queries) error {
+				rows, err := q2.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
 					ID:     row.ID,
 					Status: "expired",
-				}); err != nil {
+				})
+				if err != nil || rows == 0 {
 					return fmt.Errorf("update approval expired: %w", err)
 				}
 				convo, err := q2.GetConversationForUpdate(ctx, row.UserID)
@@ -50,7 +51,9 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 					}
 				}
 				return nil
-			})
+			}); txErr != nil {
+				return fmt.Errorf("update expired approval: %w", txErr)
+			}
 			return fmt.Errorf("approval expired")
 		}
 
@@ -97,11 +100,15 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 		}
 
 		// Update approval status.
-		if err := q.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
+		rows, err := q.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
 			ID:     row.ID,
 			Status: status,
-		}); err != nil {
+		})
+		if err != nil {
 			return fmt.Errorf("update approval: %w", err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("approval already decided: %s", row.Status)
 		}
 
 		// If approved, move the conversation back to awaiting_confirmation.

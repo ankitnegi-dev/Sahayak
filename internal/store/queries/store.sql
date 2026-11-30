@@ -163,7 +163,7 @@ SELECT id, user_id, child_id, order_snapshot, reason, status, short_code, create
 FROM approvals
 WHERE id = $1;
 
--- name: UpdateApprovalStatus :exec
+-- name: UpdateApprovalStatus :execrows
 UPDATE approvals
 SET status = $2, decided_at = now()
 WHERE id = $1 AND status = 'pending';

@@ -1,10 +1,16 @@
 package conversation
 
-import "github.com/jackc/pgx/v5/pgtype"
+import (
+	"fmt"
+
+	"github.com/jackc/pgx/v5/pgtype"
+)
 
 func pgtypeUUID(s string) pgtype.UUID {
 	var u pgtype.UUID
-	_ = u.Scan(s)
+	if err := u.Scan(s); err != nil {
+		panic(fmt.Errorf("pgtypeUUID: invalid UUID %q: %w", s, err))
+	}
 	return u
 }
 

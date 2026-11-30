@@ -737,7 +737,7 @@ func (q *Queries) SumTodaySpend(ctx context.Context, arg SumTodaySpendParams) (i
 	return total, err
 }
 
-const updateApprovalStatus = `-- name: UpdateApprovalStatus :exec
+const updateApprovalStatus = `-- name: UpdateApprovalStatus :execrows
 UPDATE approvals
 SET status = $2, decided_at = now()
 WHERE id = $1 AND status = 'pending'
@@ -748,9 +748,12 @@ type UpdateApprovalStatusParams struct {
 	Status string      `db:"status" json:"status"`
 }
 
-func (q *Queries) UpdateApprovalStatus(ctx context.Context, arg UpdateApprovalStatusParams) error {
-	_, err := q.db.Exec(ctx, updateApprovalStatus, arg.ID, arg.Status)
-	return err
+func (q *Queries) UpdateApprovalStatus(ctx context.Context, arg UpdateApprovalStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateApprovalStatus, arg.ID, arg.Status)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateOrderStatus = `-- name: UpdateOrderStatus :exec

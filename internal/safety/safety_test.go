@@ -324,3 +324,69 @@ func TestSafety_UnsavedDestinationNeedsApproval(t *testing.T) {
 	require.Equal(t, SafetyNeedsApproval, decision.Type)
 	require.Equal(t, "unknown_destination", decision.Reason)
 }
+func TestSafety_ApprovalDoesNotOverrideDenyReasons(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := mustCreateUser(t, pool, "+91980000001", "parent")
+
+	// Set per-ride cap very low.
+	pool.Exec(ctx, "INSERT INTO limits (user_id, per_ride_cap_paise, daily_cap_paise) VALUES ($1, 1, 100000) ON CONFLICT (user_id) DO UPDATE SET per_ride_cap_paise = 1, daily_cap_paise = 100000", parentID)
+
+	clock := RealClock{}
+	checker := NewChecker(store.NewStore(pool), clock, DefaultConfig())
+
+	// Create an approval that matches.
+	approval := &Approval{
+		Status:    "approved",
+		Pickup:    "Home",
+		Drop:      "Airport",
+		RequestID: "req-1",
+		ExpiresAt: time.Now().Add(15 * time.Minute),
+	}
+
+	// per_ride_cap: fare=100 > cap=1 -> deny even with approval.
+	decision := checker.Check(ctx, SafetyRequest{
+		UserID:    parentID,
+		Pickup:    "Home",
+		Drop:      "Airport",
+		FarePaise: 100,
+		Now:       time.Now(),
+		RequestID: "req-1",
+		Approval:  approval,
+	})
+	require.Equal(t, SafetyDeny, decision.Type)
+	require.Equal(t, "per_ride_cap", decision.Reason)
+
+	// daily_cap: set daily spend high, per-ride cap high enough.
+	pool.Exec(ctx, "UPDATE limits SET per_ride_cap_paise = 100000 WHERE user_id = $1", parentID)
+	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, pickup, drop_location, amount_paise, idempotency_key) VALUES ($1, 'ride', 'booked', 'Home', 'Airport', 99999, 'test-key')", parentID)
+
+	decision2 := checker.Check(ctx, SafetyRequest{
+		UserID:    parentID,
+		Pickup:    "Home",
+		Drop:      "Airport",
+		FarePaise: 100,
+		Now:       time.Now(),
+		RequestID: "req-1",
+		Approval:  approval,
+	})
+	require.Equal(t, SafetyDeny, decision2.Type)
+	require.Equal(t, "daily_cap", decision2.Reason)
+
+	// kill_switch: turn on kill switch.
+	pool.Exec(ctx, "UPDATE limits SET kill_switch = true WHERE user_id = $1", parentID)
+
+	decision3 := checker.Check(ctx, SafetyRequest{
+		UserID:    parentID,
+		Pickup:    "Home",
+		Drop:      "Airport",
+		FarePaise: 0,
+		Now:       time.Now(),
+		RequestID: "req-1",
+		Approval:  approval,
+	})
+	require.Equal(t, SafetyDeny, decision3.Type)
+	require.Equal(t, "kill_switch", decision3.Reason)
+}
