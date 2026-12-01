@@ -1464,6 +1464,77 @@ func TestApproval_KillSwitchAfterApprovalDenies(t *testing.T) {
 	require.Equal(t, 0, count, "kill switch should prevent booking")
 }
 
+func TestApproval_ExpiresByOwnExpiresAt(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, clock)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// Set the approval's expires_at to 1 minute from now (shorter than 15-min default).
+	pool.Exec(ctx, "UPDATE approvals SET expires_at = $1 WHERE short_code = $2", clock.now.Add(1*time.Minute), code)
+
+	// Advance clock past the row's own expires_at.
+	clock.now = clock.now.Add(2 * time.Minute)
+
+	// Child tries to approve -> should fail (expired).
+	_, err := engine.DecideApproval(ctx, childID, code, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "expired")
+
+	// Conversation should be idle.
+	var state string
+	pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state)
+	require.Equal(t, "idle", state)
+}
+
+func TestApproval_ChangedPickupAfterApprovalNotBooked(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home", "mandir": "Temple"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, clock)
+
+	// Request with unsaved destination -> triggers approval.
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// Child approves.
+	engine.DecideApproval(ctx, childID, code, true)
+
+	// Parent changes pickup (mandir se ... instead of ghar se ...).
+	engine.Handle(ctx, parentID, "mandir se IGI Airport Terminal 3")
+
+	// Parent says "haan" -> should NOT book on old approval.
+	reply, err := engine.Handle(ctx, parentID, "haan")
+	require.NoError(t, err)
+	require.NotContains(t, reply.Text, "book ho gaya")
+
+	var count int
+	pool.QueryRow(ctx, "SELECT count(*) FROM orders WHERE user_id = $1", parentID).Scan(&count)
+	require.Equal(t, 0, count, "changed pickup should not be booked on old approval")
+}
 // fakeClock is an injectable clock for tests.
 type fakeClock struct {
 	now time.Time
