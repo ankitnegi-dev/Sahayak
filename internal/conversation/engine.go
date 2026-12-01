@@ -515,7 +515,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		}
 
 		// Handle confirm with nothing pending.
-		if intent.Action == llm.ActionConfirm && state != StateAwaitingConfirmation && state != StateActiveRide && state != StateBooking && replyText == "" {
+		if intent.Action == llm.ActionConfirm && state != StateAwaitingConfirmation && state != StateAwaitingApproval && state != StateActiveRide && state != StateBooking && replyText == "" {
 			nextState = state
 			replyText = replies.RenderNoPendingBooking(lang)
 		}
@@ -535,16 +535,37 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		// Active ride check already handled above (before place resolution).
 
 		// Handle awaiting_approval state.
-		if state == StateAwaitingApproval && replyText == "" {
-			// Check expiry (15 minutes).
-			if now.Sub(cc.LastPromptAt) > 15*time.Minute {
+		if state == StateAwaitingApproval {
+			// Cancel cancels the pending approval.
+			if intent.Action == llm.ActionCancel {
+				// Void the pending approval.
+				row, err := q.GetLatestApprovalByUser(ctx, pgtypeUUID(userID))
+				if err == nil && row.Status == "pending" {
+					if _, updateErr := q.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
+						ID:     row.ID,
+						Status: "denied",
+					}); updateErr != nil {
+						// Best effort.
+					}
+				}
 				nextState = StateIdle
-				replyText = replies.RenderTimeout(lang)
+				replyText = replies.RenderCancelled(lang)
 				cc = ConversationContext{}
 				cc.RequestID = ""
 			} else {
+				// Any other message: still waiting.
 				nextState = StateAwaitingApproval
 				replyText = replies.RenderApprovalNeeded(lang)
+				// Check expiry (15 minutes).
+				if now.Sub(cc.LastPromptAt) > 15*time.Minute {
+					nextState = StateIdle
+					replyText = replies.RenderTimeout(lang)
+					cc = ConversationContext{}
+					cc.RequestID = ""
+					if e.notifier != nil {
+						e.notifier.Notify(ctx, userID, "Approval expired. Please try again.")
+					}
+				}
 			}
 		}
 

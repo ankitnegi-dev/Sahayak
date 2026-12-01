@@ -1547,6 +1547,76 @@ func TestApproval_ChangedPickupAfterApprovalNotBooked(t *testing.T) {
 	pool.QueryRow(ctx, "SELECT count(*) FROM orders WHERE user_id = $1", parentID).Scan(&count)
 	require.Equal(t, 0, count, "changed pickup should not be booked on old approval")
 }
+func TestApproval_ParentMessageDuringAwaitingApproval_StillWaiting(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	notifier := &FakeNotifier{}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, notifier, clock)
+
+	// Request with unsaved destination -> triggers approval.
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	// Parent sends "haan" while awaiting approval -> still waiting.
+	reply, err := engine.Handle(ctx, parentID, "haan")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "pooch raha hoon")
+
+	// State should remain awaiting_approval.
+	var state string
+	pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state)
+	require.Equal(t, "awaiting_approval", state)
+
+	// Cancel cancels the pending approval.
+	reply, err = engine.Handle(ctx, parentID, "cancel")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "cancel")
+
+	// State should be idle.
+	pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state)
+	require.Equal(t, "idle", state)
+}
+
+func TestApproval_NotificationOnApprove(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	notifier := &FakeNotifier{}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, notifier, clock)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// Child approves -> parent should receive exactly one notification.
+	engine.DecideApproval(ctx, childID, code, true)
+	// Count messages to parent only.
+	parentMsgs := 0
+	for _, m := range notifier.Messages {
+		if m.To == parentID {
+			parentMsgs++
+		}
+	}
+	require.Equal(t, 1, parentMsgs, "exactly one message to parent per decision")
+
+	// (Deny case tested separately in other tests.)
+}
 // fakeClock is an injectable clock for tests.
 type fakeClock struct {
 	now time.Time

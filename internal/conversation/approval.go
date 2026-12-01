@@ -54,6 +54,9 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 			}); txErr != nil {
 				return fmt.Errorf("update expired approval: %w", txErr)
 			}
+			if e.notifier != nil {
+				e.notifier.Notify(ctx, uuidToString(row.UserID), "Approval expired. Please try again.")
+			}
 			return fmt.Errorf("approval expired")
 		}
 
@@ -143,6 +146,13 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 			if err != nil {
 				return fmt.Errorf("update conversation: %w", err)
 			}
+			// Notify parent with confirmation message.
+			if e.notifier != nil {
+				msg := "Pickup: " + snapshotPickup + "\nDrop: " + snapshotDrop + "\nKya yeh sahi hai? Haan ya Nahi?"
+				if notifyErr := e.notifier.Notify(ctx, uuidToString(row.UserID), msg); notifyErr != nil {
+					// Log but don't fail the transaction.
+				}
+			}
 		}
 
 		// If denied, move the conversation back to idle.
@@ -164,6 +174,12 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 			})
 			if err != nil {
 				return fmt.Errorf("update conversation: %w", err)
+			}
+			// Notify parent with short message.
+			if e.notifier != nil {
+				if notifyErr := e.notifier.Notify(ctx, uuidToString(row.UserID), "Booking cancelled by family."); notifyErr != nil {
+					// Log but don't fail.
+				}
 			}
 		}
 
