@@ -545,7 +545,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 						ID:     row.ID,
 						Status: "denied",
 					}); updateErr != nil {
-						// Best effort.
+						slog.Warn("approval update failed", "error", updateErr)
 					}
 				}
 				nextState = StateIdle
@@ -563,7 +563,9 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 					cc = ConversationContext{}
 					cc.RequestID = ""
 					if e.notifier != nil {
-						e.notifier.Notify(ctx, userID, "Approval expired. Please try again.")
+						if notifyErr := e.notifier.Notify(ctx, userID, "Approval expired. Please try again."); notifyErr != nil {
+							slog.Warn("notifier failed", "error", notifyErr)
+						}
 					}
 				}
 			}

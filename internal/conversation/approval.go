@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/safety"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
@@ -55,7 +56,9 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 				return fmt.Errorf("update expired approval: %w", txErr)
 			}
 			if e.notifier != nil {
-				e.notifier.Notify(ctx, uuidToString(row.UserID), "Approval expired. Please try again.")
+				if notifyErr := e.notifier.Notify(ctx, uuidToString(row.UserID), "Approval expired. Please try again."); notifyErr != nil {
+					slog.Warn("notifier failed", "error", notifyErr)
+				}
 			}
 			return fmt.Errorf("approval expired")
 		}
@@ -150,7 +153,7 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 			if e.notifier != nil {
 				msg := "Pickup: " + snapshotPickup + "\nDrop: " + snapshotDrop + "\nKya yeh sahi hai? Haan ya Nahi?"
 				if notifyErr := e.notifier.Notify(ctx, uuidToString(row.UserID), msg); notifyErr != nil {
-					// Log but don't fail the transaction.
+					slog.Warn("notifier failed", "error", notifyErr)
 				}
 			}
 		}
@@ -178,7 +181,7 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 			// Notify parent with short message.
 			if e.notifier != nil {
 				if notifyErr := e.notifier.Notify(ctx, uuidToString(row.UserID), "Booking cancelled by family."); notifyErr != nil {
-					// Log but don't fail.
+					slog.Warn("notifier failed", "error", notifyErr)
 				}
 			}
 		}

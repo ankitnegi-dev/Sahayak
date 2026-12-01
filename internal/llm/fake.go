@@ -18,10 +18,12 @@ func (FakeExtractor) Name() string { return "fake" }
 
 // Extract implements Extractor.
 func (FakeExtractor) Extract(_ context.Context, text string, convoContext string) (Intent, error) {
-	text = strings.TrimSpace(strings.ToLower(text))
-	if text == "" {
+	original := strings.TrimSpace(text)
+	lower := strings.ToLower(original)
+	if lower == "" {
 		return Intent{Action: ActionUnknown, Confidence: 0}, nil
 	}
+	text = lower
 
 	// The context is passed as a string containing state info.
 
@@ -43,37 +45,37 @@ func (FakeExtractor) Extract(_ context.Context, text string, convoContext string
 	// extract places first. If the user provides both, use both. Otherwise
 	// treat the whole text as the requested place.
 	if strings.Contains(convoContext, "state=awaiting_pickup") {
-		p, d := extractPlaces(text)
+		p, d := extractPlaces(original)
 		if p != "" && d != "" {
 			return Intent{Action: ActionBookRide, Pickup: p, Drop: d, Confidence: 0.9}, nil
 		}
 		if p != "" {
 			return Intent{Action: ActionBookRide, Pickup: p, Confidence: 0.9}, nil
 		}
-		return Intent{Action: ActionBookRide, Pickup: text, Confidence: 0.9}, nil
+		return Intent{Action: ActionBookRide, Pickup: original, Confidence: 0.9}, nil
 	}
 	if strings.Contains(convoContext, "state=awaiting_drop") {
-		_, d := extractPlaces(text)
+		_, d := extractPlaces(original)
 		if d != "" {
 			return Intent{Action: ActionBookRide, Drop: d, Confidence: 0.9}, nil
 		}
-		return Intent{Action: ActionBookRide, Drop: text, Confidence: 0.9}, nil
+		return Intent{Action: ActionBookRide, Drop: original, Confidence: 0.9}, nil
 	}
 
 	// Book ride: look for cab/ride keywords.
 	if containsAny(text, "cab", "taxi", "ride", "auto", "rickshaw", "book") {
 		intent := Intent{Action: ActionBookRide, Confidence: 0.9}
-		intent.Pickup, intent.Drop = extractPlaces(text)
+		intent.Pickup, intent.Drop = extractPlaces(original)
 		return intent, nil
 	}
 
 	// Place names alone might indicate a booking context.
 	if containsAny(text, "ghar", "mandir", "hospital", "office", "station", "airport", "market") {
 		intent := Intent{Action: ActionBookRide, Confidence: 0.9}
-		p, d := extractPlaces(text)
+		p, d := extractPlaces(original)
 		if p == "" && d == "" {
 			// Single place name with no "se" pattern: treat as pickup.
-			intent.Pickup = text
+			intent.Pickup = original
 		} else {
 			intent.Pickup = p
 			intent.Drop = d
