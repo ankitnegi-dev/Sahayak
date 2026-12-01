@@ -760,3 +760,41 @@ LLM extracted them in a booking context.
 6. Approval snapshot: DecideApproval parses the order snapshot before
    updating conversation state, so the restored pickup/drop/request_id
    are available when setting the awaiting_confirmation state.
+
+## ADR-041: Phase 6 hardening
+
+**Status:** Accepted
+
+**Context:** Manual testing and review revealed gaps in the approval flow:
+approval persistence, parent notifications, correction semantics, and
+safety rule test coverage.
+
+**Decision:**
+
+1. Approval persistence in one transaction: DecideApproval updates the
+   approval row (status + decided_at) and moves the conversation to
+   awaiting_confirmation in the same WithTx. If either fails, both roll
+   back and the child gets an error. UpdateApprovalStatus uses :execrows
+   and checks rows affected.
+
+2. created_at from injectable clock: CreateApproval sets created_at from
+   the clock (not DB now()), so expires_at > created_at holds regardless
+   of clock/DB time skew.
+
+3. Parent notifications: on approve, the parent receives a confirmation
+   message ("Pickup ... Drop ... Kya yeh sahi hai?") via the Notifier.
+   On deny or expiry, the parent receives a short message and the
+   conversation returns to idle. In awaiting_approval, any message other
+   than cancel gets a "still waiting" reply; only cancel voids the
+   approval.
+
+4. Correction semantics: in awaiting_approval or awaiting_confirmation, a
+   message naming a place is a correction, not a new request. It voids
+   the pending/approved approval (status void), updates the pickup or
+   drop, re-runs the safety check, and tells the parent what changed.
+   Old approval codes can no longer be approved.
+
+5. Safety-types refactor: moved Clock, RealClock, SafetyChecker,
+   SafetyRequest, SafetyDecision, SafetyAllow/Deny/NeedsApproval, and
+   Approval from conversation to safety package to break the import cycle
+   that prevented conversation tests from using the real checker.

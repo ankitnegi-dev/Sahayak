@@ -285,10 +285,28 @@ happen. The LLM cannot influence these rules (ADR-004).
 
 ### Approval flow
 
-When a rule returns NeedsApproval, an approval row is created and the
-conversation moves to `awaiting_approval`. The child must approve via the
-dashboard or `/approve <code>` in chat. Approval unlocks the confirmation
-step but never replaces the parent's "haan".
+When a rule returns NeedsApproval, an approval row is created (with a
+15-minute expiry) and the conversation moves to `awaiting_approval`. The
+child must approve via the dashboard or `/approve <code>` in chat.
+
+On approval, the parent receives a confirmation message ("Pickup ... Drop ...
+Kya yeh sahi hai?") via the Notifier. On deny or expiry, the parent
+receives a short message and the conversation returns to idle.
+
+In `awaiting_approval`, any message other than "cancel" gets a "still
+waiting for your family" reply and changes nothing. Only "cancel" voids
+the pending approval and returns to idle.
+
+Approval unlocks the confirmation step but never replaces the parent's
+"haan". Safety is re-checked at booking time; Deny wins over stale
+approval.
+
+### Correction semantics
+
+In `awaiting_approval` or `awaiting_confirmation`, a message naming a place
+is a correction, not a new request. It voids the pending/approved approval
+(status `void`), updates the pickup or drop, re-runs the safety check, and
+tells the parent what changed. Old approval codes can no longer be approved.
 
 ### Manual testing in cmd/chat
 
