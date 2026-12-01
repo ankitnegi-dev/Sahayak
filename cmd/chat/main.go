@@ -67,10 +67,10 @@ func run() error {
 	}
 
 	// Clean up test data from previous runs.
-	pool.Exec(ctx, "DELETE FROM orders WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
-	pool.Exec(ctx, "DELETE FROM conversations WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
-	pool.Exec(ctx, "DELETE FROM saved_places WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
-	pool.Exec(ctx, "DELETE FROM users WHERE phone = '+919999999999'")
+	_, _ = pool.Exec(ctx, "DELETE FROM orders WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
+	_, _ = pool.Exec(ctx, "DELETE FROM conversations WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
+	_, _ = pool.Exec(ctx, "DELETE FROM saved_places WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
+	_, _ = pool.Exec(ctx, "DELETE FROM users WHERE phone = '+919999999999'")
 
 	// Create test user with saved places.
 	var userID string
@@ -87,7 +87,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create child: %w", err)
 	}
-	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childUserID, userID)
+	_, _ = pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childUserID, userID)
 
 	places := map[string]string{"ghar": "123 Main Street", "mandir": "Temple Road"}
 	for label, addr := range places {
@@ -163,8 +163,8 @@ func run() error {
 			continue
 		}
 		if text == "/reset" {
-			pool.Exec(ctx, "UPDATE conversations SET state = 'idle', context = '{}' WHERE user_id = $1", userID)
-			pool.Exec(ctx, "DELETE FROM orders WHERE user_id = $1", userID)
+			_, _ = pool.Exec(ctx, "UPDATE conversations SET state = 'idle', context = '{}' WHERE user_id = $1", userID)
+			_, _ = pool.Exec(ctx, "DELETE FROM orders WHERE user_id = $1", userID)
 			fmt.Println("Conversation reset to idle.")
 			continue
 		}
@@ -178,7 +178,7 @@ func run() error {
 
 		// Show current state.
 		var state string
-		pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", userID).Scan(&state)
+		_ = pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", userID).Scan(&state)
 		fmt.Printf("  [state: %s]\n", state)
 	}
 

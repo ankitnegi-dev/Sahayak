@@ -1526,6 +1526,18 @@ func TestApproval_ChangedPickupAfterApprovalNotBooked(t *testing.T) {
 	// Parent changes pickup (mandir se ... instead of ghar se ...).
 	engine.Handle(ctx, parentID, "mandir se IGI Airport Terminal 3")
 
+	// Old approval remains approved but its snapshot no longer matches the new request.
+	var approvalStatus string
+	pool.QueryRow(ctx, "SELECT status FROM approvals WHERE short_code = $1", code).Scan(&approvalStatus)
+	t.Logf("old approval status: %s", approvalStatus)
+
+	// Conversation should be in awaiting_confirmation (new request) or awaiting_approval (new approval).
+	var state string
+	var ctxJSON []byte
+	pool.QueryRow(ctx, "SELECT state, context FROM conversations WHERE user_id = $1", parentID).Scan(&state, &ctxJSON)
+	t.Logf("state after change: %s, context: %s", state, string(ctxJSON))
+	require.NotEqual(t, "idle", state)
+
 	// Parent says "haan" -> should NOT book on old approval.
 	reply, err := engine.Handle(ctx, parentID, "haan")
 	require.NoError(t, err)

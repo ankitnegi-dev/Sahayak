@@ -153,7 +153,10 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		}
 
 		// Extract intent.
-		convoCtxJSON, _ := json.Marshal(cc)
+		convoCtxJSON, marshalErr := json.Marshal(cc)
+		if marshalErr != nil {
+			return fmt.Errorf("marshal context: %w", marshalErr)
+		}
 		contextStr := fmt.Sprintf("state=%s %s", state, string(convoCtxJSON))
 		intent, err = e.extractor.Extract(ctx, text, contextStr)
 		if err != nil {
@@ -307,9 +310,9 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			// Look up the latest approval for this user.
 			var approval *Approval
 			row, err := q.GetLatestApprovalByUser(ctx, pgtypeUUID(userID))
-			if err != nil {
-				// No approval found.
-			}
+			// If no approval found, row is zero value and err is non-nil;
+			// the subsequent check handles this gracefully.
+			_ = err
 			if err == nil && row.Status == "approved" {
 				a := &Approval{
 					ID:        uuidToString(row.ID),
@@ -424,10 +427,13 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 					cc.RequestID = ""
 				} else {
 					// Order created. Append audit row in the same transaction.
-					details, _ := json.Marshal(map[string]any{
+					details, marshalErr := json.Marshal(map[string]any{
 						"order_id":   uuidToString(order.ID),
 						"request_id": cc.RequestID,
 					})
+					if marshalErr != nil {
+						slog.Warn("marshal details failed", "error", marshalErr)
+					}
 					_, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 						Actor:      userID,
 						Action:     "order_created",
@@ -594,11 +600,15 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 						replyText = replies.RenderSafetyDeny(lang, "no_approver")
 						cc.RequestID = ""
 					} else {
-						snapshot, _ := json.Marshal(map[string]any{
+						snapshot, marshalErr := json.Marshal(map[string]any{
 							"pickup":     cc.Pickup,
 							"drop":       cc.Drop,
 							"request_id": cc.RequestID,
 						})
+						if marshalErr != nil {
+							// Should never happen for this map.
+							slog.Warn("marshal snapshot failed", "error", marshalErr)
+						}
 						shortCode := newRequestID()[:6]
 						expiresAt := now.Add(15 * time.Minute)
 						_, err := q.CreateApproval(ctx, store.CreateApprovalParams{
@@ -619,7 +629,9 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 							nextState = StateAwaitingApproval
 							replyText = replies.RenderApprovalNeeded(lang)
 							if e.notifier != nil {
-								e.notifier.Notify(ctx, childID, "Approval needed: "+decision.Reason+" (code: "+shortCode+")")
+								if notifyErr := e.notifier.Notify(ctx, childID, "Approval needed: "+decision.Reason+" (code: "+shortCode+")"); notifyErr != nil {
+									slog.Warn("notifier failed", "error", notifyErr)
+								}
 							}
 							if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 								Actor:      userID,
@@ -662,10 +674,13 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			return fmt.Errorf("conversation: persist: %w", err)
 		}
 
-		details, _ := json.Marshal(map[string]any{
+		details, marshalErr := json.Marshal(map[string]any{
 			"intent": string(intent.Action),
 			"state":  nextState,
 		})
+		if marshalErr != nil {
+			return fmt.Errorf("marshal details: %w", marshalErr)
+		}
 		if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 			Actor:      userID,
 			Action:     "message_handled",
@@ -931,10 +946,13 @@ func (e *Engine) persist(ctx context.Context, q *store.Queries, userID string, c
 	if err != nil {
 		return fmt.Errorf("conversation: persist: %w", err)
 	}
-	details, _ := json.Marshal(map[string]any{
+	details, marshalErr := json.Marshal(map[string]any{
 		"intent": string(intent.Action),
 		"state":  state,
 	})
+	if marshalErr != nil {
+		slog.Warn("marshal details failed", "error", marshalErr)
+	}
 	if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 		Actor:      userID,
 		Action:     action,

@@ -17,9 +17,4 @@ func pgtypeText(s string) pgtype.Text {
 }
 
 // uuidToString converts a pgtype.UUID to its string form.
-func uuidToString(u pgtype.UUID) string {
-	if !u.Valid {
-		return ""
-	}
-	return u.String()
-}
+

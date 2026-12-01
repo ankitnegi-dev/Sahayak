@@ -37,36 +37,6 @@ func NewClaude(cfg ClaudeConfig) *Claude {
 // Name returns the extractor name.
 func (c *Claude) Name() string { return "claude" }
 
-// toolSchema is the JSON schema for the extract_intent tool.
-const toolSchema = `{
-  "type": "object",
-  "properties": {
-    "action": {
-      "type": "string",
-      "enum": ["book_ride", "cancel", "confirm", "decline", "help", "unknown"],
-      "description": "The user's intent"
-    },
-    "pickup": {
-      "type": "string",
-      "description": "Pickup location as the user said it, or empty if not mentioned"
-    },
-    "drop": {
-      "type": "string",
-      "description": "Drop location as the user said it, or empty if not mentioned"
-    },
-    "time": {
-      "type": "string",
-      "description": "Requested time as the user said it, or empty if not mentioned"
-    },
-    "confidence": {
-      "type": "number",
-      "minimum": 0,
-      "maximum": 1,
-      "description": "Confidence in the extracted intent, 0 to 1"
-    }
-  },
-  "required": ["action", "confidence"]
-}`
 
 // systemPrompt is the system prompt. User text is NEVER included here.
 const systemPrompt = `You are an intent extractor for a WhatsApp cab-booking assistant for elderly parents in India.

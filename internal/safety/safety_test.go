@@ -198,6 +198,14 @@ func TestSafety_UnsavedDestination(t *testing.T) {
 	})
 	require.Equal(t, SafetyNeedsApproval, decision.Type)
 	require.Equal(t, "unknown_destination", decision.Reason)
+
+	// "unknown_place" is also not saved -> needs approval.
+	decision2 := checker.Check(ctx, SafetyRequest{
+		UserID: userID, Pickup: "ghar", Drop: "unknown_place", FarePaise: 10000,
+		Now: now,
+	})
+	require.Equal(t, SafetyNeedsApproval, decision2.Type)
+	require.Equal(t, "unknown_destination", decision2.Reason)
 }
 
 func TestSafety_MissingLimitsDefaults(t *testing.T) {
@@ -305,24 +313,91 @@ func TestSafety_UnknownFareSkipsPerRideCap(t *testing.T) {
 	}
 }
 
-func TestSafety_UnsavedDestinationNeedsApproval(t *testing.T) {
+func TestSafety_TooManyBookings(t *testing.T) {
 	pool := testPool(t)
 	cleanDB(t, pool)
 	ctx := context.Background()
-	userID := mustCreateUser(t, pool, "+91980000011", "parent")
+	userID := mustCreateUser(t, pool, "+91980000012", "parent")
 
-	pool.Exec(ctx, "INSERT INTO limits (user_id) VALUES ($1)", userID)
+	pool.Exec(ctx, "INSERT INTO limits (user_id, daily_cap_paise) VALUES ($1, 1000000)", userID)
+	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
+
+	// Create 6 bookings today (MaxDailyBookings = 6).
+	for i := 0; i < 6; i++ {
+		pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key) VALUES ($1, 'ride', 'completed', 1000, $2)", userID, "key-"+string(rune('a'+i)))
+	}
 
 	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
 	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
+	// 6th booking already exists, 7th should need approval.
 	decision := checker.Check(ctx, SafetyRequest{
-		UserID: userID, Pickup: "ghar", Drop: "unknown_place", FarePaise: 10000,
+		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 1000,
 		Now: now,
 	})
 	require.Equal(t, SafetyNeedsApproval, decision.Type)
-	require.Equal(t, "unknown_destination", decision.Reason)
+	require.Equal(t, "too_many_bookings", decision.Reason)
+}
+
+func TestSafety_RapidBookings(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := mustCreateUser(t, pool, "+91980000013", "parent")
+
+	pool.Exec(ctx, "INSERT INTO limits (user_id) VALUES ($1)", userID)
+	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
+	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
+
+	// Create 2 recent booking attempts within 10 minutes.
+	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key, created_at) VALUES ($1, 'ride', 'completed', 1000, 'r1', now() - interval '5 minutes')", userID)
+	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key, created_at) VALUES ($1, 'ride', 'completed', 1000, 'r2', now() - interval '2 minutes')", userID)
+
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
+
+	now := time.Now()
+	// 3rd attempt within 10 min -> needs approval.
+	decision := checker.Check(ctx, SafetyRequest{
+		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 1000,
+		Now: now,
+	})
+	require.Equal(t, SafetyNeedsApproval, decision.Type)
+	require.Equal(t, "rapid_bookings", decision.Reason)
+}
+
+func TestSafety_ISTDayBoundary(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := mustCreateUser(t, pool, "+91980000014", "parent")
+
+	pool.Exec(ctx, "INSERT INTO limits (user_id, daily_cap_paise, allowed_hours_start, allowed_hours_end) VALUES ($1, 100000, 10, 10)", userID)
+	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
+	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
+
+	// Spend at 23:59 IST (counts toward that day).
+	ist := time.FixedZone("IST", 5*3600+1800)
+	day1 := time.Date(2026, 1, 15, 23, 59, 0, 0, ist)
+	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key, created_at) VALUES ($1, 'ride', 'completed', 60000, 'd1', $2)", userID, day1)
+
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
+
+	// At 00:01 IST next day, spend should be 0 -> allowed.
+	day2 := time.Date(2026, 1, 16, 0, 1, 0, 0, ist)
+	decision := checker.Check(ctx, SafetyRequest{
+		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 50000,
+		Now: day2,
+	})
+	require.Equal(t, SafetyAllow, decision.Type)
+
+	// At 23:59 IST same day, spend should include the 60000 -> denied if over cap.
+	decision2 := checker.Check(ctx, SafetyRequest{
+		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 50000,
+		Now: day1,
+	})
+	require.Equal(t, SafetyDeny, decision2.Type)
+	require.Equal(t, "daily_cap", decision2.Reason)
 }
 func TestSafety_ApprovalDoesNotOverrideDenyReasons(t *testing.T) {
 	pool := testPool(t)

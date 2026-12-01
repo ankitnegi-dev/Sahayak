@@ -119,7 +119,10 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 			}
 			convo.State = string(StateAwaitingConfirmation)
 			// Update context with the snapshot data.
-			cc, _ := UnmarshalContext(convo.Context)
+			cc, unmarshalErr := UnmarshalContext(convo.Context)
+			if unmarshalErr != nil {
+				return fmt.Errorf("unmarshal context: %w", unmarshalErr)
+			}
 			cc.RequestID = snapshotRequestID
 			if snapshotPickup != "" {
 				cc.Pickup = snapshotPickup
@@ -149,7 +152,10 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 				return fmt.Errorf("load conversation: %w", err)
 			}
 			convo.State = string(StateIdle)
-			marshaled2, _ := (ConversationContext{}).Marshal()
+			marshaled2, marshalErr := (ConversationContext{}).Marshal()
+			if marshalErr != nil {
+				return fmt.Errorf("marshal context: %w", marshalErr)
+			}
 			convo.Context = marshaled2
 			_, err = q.UpsertConversation(ctx, store.UpsertConversationParams{
 				UserID:  row.UserID,
@@ -162,11 +168,14 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 		}
 
 		// Audit.
-		details, _ := json.Marshal(map[string]any{
+		details, marshalErr := json.Marshal(map[string]any{
 			"approval_id": uuidToString(row.ID),
 			"decided_by":  actorUserID,
 			"status":      status,
 		})
+		if marshalErr != nil {
+			return fmt.Errorf("marshal details: %w", marshalErr)
+		}
 		if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 			Actor:      actorUserID,
 			Action:     "approval_decided",
