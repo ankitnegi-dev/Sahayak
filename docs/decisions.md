@@ -798,3 +798,22 @@ safety rule test coverage.
    SafetyRequest, SafetyDecision, SafetyAllow/Deny/NeedsApproval, and
    Approval from conversation to safety package to break the import cycle
    that prevented conversation tests from using the real checker.
+
+## ADR-042: Single-use approval decisions and fail-closed safety
+
+**Status:** Accepted
+
+**Context:** Review found that UpdateApprovalStatus could act on non-pending
+approvals (voiding was possible from any status), and safety fail-closed
+needed explicit test coverage.
+
+**Decision:**
+
+1. Single-use decisions: UpdateApprovalStatus only acts on status 'pending'
+   (approve/deny decisions). Voiding requires a separate VoidApproval query
+   that only acts on 'pending' or 'approved' status. Denied and expired
+   approvals cannot be voided.
+
+2. Fail-closed: safety.Check returns Deny "safety_check_failed" on any
+   store error or cancelled context, never Allow. Tested with cancelled
+   context and closed pool.
