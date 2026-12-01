@@ -471,9 +471,13 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 				}
 				nextState = state
 				// Append audit row.
+				auditAction := "cancel_requested_during_booking"
+				if state == StateActiveRide {
+					auditAction = "cancel_requested_during_active_ride"
+				}
 				if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
 					Actor:      userID,
-					Action:     "cancel_requested_during_booking",
+					Action:     auditAction,
 					EntityType: pgtypeText("conversation"),
 					EntityID:   pgtypeText(userID),
 					Details:    []byte("{}"),
