@@ -838,7 +838,7 @@ func TestEngine_CancelDuringActiveRide(t *testing.T) {
 
 	// Audit row should be written.
 	var auditCount int
-	pool.QueryRow(ctx, "SELECT count(*) FROM audit_log WHERE action = 'cancel_requested_during_booking' AND entity_id = $1", userID).Scan(&auditCount)
+	pool.QueryRow(ctx, "SELECT count(*) FROM audit_log WHERE action = 'cancel_requested_during_active_ride' AND entity_id = $1", userID).Scan(&auditCount)
 	require.GreaterOrEqual(t, auditCount, 1)
 }
 
@@ -1526,10 +1526,10 @@ func TestApproval_ChangedPickupAfterApprovalNotBooked(t *testing.T) {
 	// Parent changes pickup (mandir se ... instead of ghar se ...).
 	engine.Handle(ctx, parentID, "mandir se IGI Airport Terminal 3")
 
-	// Old approval remains approved but its snapshot no longer matches the new request.
+	// Old approval should be voided.
 	var approvalStatus string
 	pool.QueryRow(ctx, "SELECT status FROM approvals WHERE short_code = $1", code).Scan(&approvalStatus)
-	t.Logf("old approval status: %s", approvalStatus)
+	require.Equal(t, "void", approvalStatus, "old approval should be voided")
 
 	// Conversation should be in awaiting_confirmation (new request) or awaiting_approval (new approval).
 	var state string

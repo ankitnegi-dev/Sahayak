@@ -575,6 +575,36 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			}
 		}
 
+		// Correction in awaiting_approval or awaiting_confirmation: a message
+		// naming a place changes the request, voiding any pending approval.
+		if (state == StateAwaitingApproval || state == StateAwaitingConfirmation) && intent.Action == llm.ActionBookRide {
+			// Void any pending approval for this user.
+			row, err := q.GetLatestApprovalByUser(ctx, pgtypeUUID(userID))
+			if err == nil && (row.Status == "pending" || row.Status == "approved") {
+				if _, updateErr := q.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
+					ID:     row.ID,
+					Status: "void",
+				}); updateErr != nil {
+					slog.Warn("approval void failed", "error", updateErr)
+				}
+				// Notify child that the earlier request was cancelled.
+				if e.notifier != nil && row.ChildID.Valid {
+					if notifyErr := e.notifier.Notify(ctx, uuidToString(row.ChildID), "Earlier request cancelled by parent."); notifyErr != nil {
+						slog.Warn("notifier failed", "error", notifyErr)
+					}
+				}
+			}
+			// Notify parent what changed.
+			if intent.Pickup != "" {
+				replyText = "Updated pickup. "
+			}
+			if intent.Drop != "" {
+				replyText = "Updated drop. "
+			}
+			// Clear the request ID so a new one is generated.
+			cc.RequestID = ""
+		}
+
 		// Handle book_ride intent (collecting places).
 		if intent.Action == llm.ActionBookRide && replyText == "" {
 			// A new booking from an active or terminal state starts fresh.

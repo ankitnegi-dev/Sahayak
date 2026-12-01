@@ -742,7 +742,7 @@ func (q *Queries) SumTodaySpend(ctx context.Context, arg SumTodaySpendParams) (i
 const updateApprovalStatus = `-- name: UpdateApprovalStatus :execrows
 UPDATE approvals
 SET status = $2, decided_at = now()
-WHERE id = $1 AND status = 'pending'
+WHERE id = $1 AND status IN ('pending', 'approved')
 `
 
 type UpdateApprovalStatusParams struct {

@@ -166,7 +166,7 @@ WHERE id = $1;
 -- name: UpdateApprovalStatus :execrows
 UPDATE approvals
 SET status = $2, decided_at = now()
-WHERE id = $1 AND status = 'pending';
+WHERE id = $1 AND status IN ('pending', 'approved');
 
 -- name: ExpireStaleApprovals :exec
 UPDATE approvals
