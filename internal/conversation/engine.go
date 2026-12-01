@@ -205,6 +205,7 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		}
 
 		// Resolve places from intent into context.
+
 		pickupFailed := false
 		dropFailed := false
 		if intent.Pickup != "" {
@@ -577,14 +578,14 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 
 		// Correction in awaiting_approval or awaiting_confirmation: a message
 		// naming a place changes the request, voiding any pending approval.
+
 		if (state == StateAwaitingApproval || state == StateAwaitingConfirmation) && intent.Action == llm.ActionBookRide {
 			// Void any pending approval for this user.
 			row, err := q.GetLatestApprovalByUser(ctx, pgtypeUUID(userID))
 			if err == nil && (row.Status == "pending" || row.Status == "approved") {
-				if _, updateErr := q.UpdateApprovalStatus(ctx, store.UpdateApprovalStatusParams{
-					ID:     row.ID,
-					Status: "void",
-				}); updateErr != nil {
+				vrows, updateErr := q.VoidApproval(ctx, row.ID)
+				fmt.Printf("DEBUG void: status=%s vrows=%d err=%v\n", row.Status, vrows, updateErr)
+				if updateErr != nil {
 					slog.Warn("approval void failed", "error", updateErr)
 				}
 				// Notify child that the earlier request was cancelled.

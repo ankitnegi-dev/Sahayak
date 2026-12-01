@@ -166,6 +166,11 @@ WHERE id = $1;
 -- name: UpdateApprovalStatus :execrows
 UPDATE approvals
 SET status = $2, decided_at = now()
+WHERE id = $1 AND status = 'pending';
+
+-- name: VoidApproval :execrows
+UPDATE approvals
+SET status = 'void', decided_at = now()
 WHERE id = $1 AND status IN ('pending', 'approved');
 
 -- name: ExpireStaleApprovals :exec

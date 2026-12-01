@@ -742,7 +742,7 @@ func (q *Queries) SumTodaySpend(ctx context.Context, arg SumTodaySpendParams) (i
 const updateApprovalStatus = `-- name: UpdateApprovalStatus :execrows
 UPDATE approvals
 SET status = $2, decided_at = now()
-WHERE id = $1 AND status IN ('pending', 'approved')
+WHERE id = $1 AND status = 'pending'
 `
 
 type UpdateApprovalStatusParams struct {
@@ -885,4 +885,18 @@ func (q *Queries) UpsertSavedPlace(ctx context.Context, arg UpsertSavedPlacePara
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const voidApproval = `-- name: VoidApproval :execrows
+UPDATE approvals
+SET status = 'void', decided_at = now()
+WHERE id = $1 AND status IN ('pending', 'approved')
+`
+
+func (q *Queries) VoidApproval(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, voidApproval, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

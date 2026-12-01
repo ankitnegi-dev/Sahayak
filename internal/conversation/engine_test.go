@@ -1617,6 +1617,147 @@ func TestApproval_NotificationOnApprove(t *testing.T) {
 
 	// (Deny case tested separately in other tests.)
 }
+func TestApproval_DenyAfterApproveRejected(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, clock)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// Child approves.
+	engine.DecideApproval(ctx, childID, code, true)
+
+	// /deny after /approve is rejected.
+	_, err := engine.DecideApproval(ctx, childID, code, false)
+	require.Error(t, err)
+
+	// Row stays approved.
+	var status string
+	pool.QueryRow(ctx, "SELECT status FROM approvals WHERE short_code = $1", code).Scan(&status)
+	require.Equal(t, "approved", status)
+}
+
+func TestApproval_SecondApproveRejected(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	notifier := &FakeNotifier{}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, notifier, clock)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+
+	// First approve.
+	engine.DecideApproval(ctx, childID, code, true)
+
+	msgCountBefore := len(notifier.Messages)
+
+	// Second approve is rejected.
+	_, err := engine.DecideApproval(ctx, childID, code, true)
+	require.Error(t, err)
+
+	// No second notification.
+	require.Equal(t, msgCountBefore, len(notifier.Messages), "no second notification on rejected re-approve")
+
+	// No second confirmation (conversation stays in awaiting_confirmation).
+	var state string
+	pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state)
+	require.Equal(t, "awaiting_confirmation", state)
+}
+
+func TestApproval_VoidFromApprovedAndPending(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home", "mandir": "Temple"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, clock)
+
+	// Pending approval -> void works.
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+	require.NotEmpty(t, code)
+	var st string
+	pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&st)
+	t.Logf("state after first handle: %s", st)
+
+	// Void via correction.
+	engine.Handle(ctx, parentID, "mandir se IGI Airport Terminal 3")
+	var status string
+	pool.QueryRow(ctx, "SELECT status FROM approvals WHERE short_code = $1", code).Scan(&status)
+	require.Equal(t, "void", status)
+
+	// Approved approval -> void works.
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+	var code2 string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1", parentID).Scan(&code2)
+	engine.DecideApproval(ctx, childID, code2, true)
+
+	engine.Handle(ctx, parentID, "mandir se IGI Airport Terminal 3")
+	var status2 string
+	pool.QueryRow(ctx, "SELECT status FROM approvals WHERE short_code = $1", code2).Scan(&status2)
+	require.Equal(t, "void", status2)
+}
+
+func TestApproval_VoidDeniedOrExpiredRejected(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, &FakeNotifier{}, clock)
+
+	engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+	var code string
+	pool.QueryRow(ctx, "SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code)
+
+	// Deny the approval.
+	engine.DecideApproval(ctx, childID, code, false)
+
+	// Voiding a denied approval should not change status.
+	var approvalID string
+	pool.QueryRow(ctx, "SELECT id::text FROM approvals WHERE short_code = $1", code).Scan(&approvalID)
+	rows, err := store.NewStore(pool).Queries().VoidApproval(ctx, store.PgtypeUUID(approvalID))
+	_ = rows
+	_ = err
+	// VoidApproval affects 0 rows for denied.
+	var status string
+	pool.QueryRow(ctx, "SELECT status FROM approvals WHERE short_code = $1", code).Scan(&status)
+	require.Equal(t, "denied", status)
+}
 // fakeClock is an injectable clock for tests.
 type fakeClock struct {
 	now time.Time

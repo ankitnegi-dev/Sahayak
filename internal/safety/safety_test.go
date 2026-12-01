@@ -399,6 +399,52 @@ func TestSafety_ISTDayBoundary(t *testing.T) {
 	require.Equal(t, SafetyDeny, decision2.Type)
 	require.Equal(t, "daily_cap", decision2.Reason)
 }
+func TestSafety_FailClosedOnCancelledContext(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := mustCreateUser(t, pool, "+919800000099", "parent")
+
+	pool.Exec(ctx, "INSERT INTO limits (user_id) VALUES ($1)", userID)
+	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
+	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
+
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
+
+	// Cancelled context.
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
+	decision := checker.Check(cancelledCtx, SafetyRequest{
+		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
+		Now: now,
+	})
+	require.Equal(t, SafetyDeny, decision.Type)
+	require.Equal(t, "safety_check_failed", decision.Reason)
+}
+
+func TestSafety_FailClosedOnClosedPool(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := mustCreateUser(t, pool, "+919800000100", "parent")
+
+	pool.Exec(ctx, "INSERT INTO limits (user_id) VALUES ($1)", userID)
+
+	// Close the pool to simulate DB failure.
+	pool.Close()
+
+	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
+
+	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
+	decision := checker.Check(ctx, SafetyRequest{
+		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 10000,
+		Now: now,
+	})
+	require.Equal(t, SafetyDeny, decision.Type)
+	require.Equal(t, "safety_check_failed", decision.Reason)
+}
 func TestSafety_ApprovalDoesNotOverrideDenyReasons(t *testing.T) {
 	pool := testPool(t)
 	cleanDB(t, pool)
