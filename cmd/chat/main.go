@@ -1,21 +1,4 @@
 // Command chat is a terminal REPL for manually testing the conversation engine.
-//
-// It creates a test user with saved places (ghar, mandir) in a real Postgres
-// database, then lets you type messages and see replies and the current state.
-//
-// Usage:
-//
-//	go run ./cmd/chat
-//
-// Environment:
-//
-//	DATABASE_URL          Postgres connection string (required)
-//	ANTHROPIC_API_KEY     If set, uses Claude for intent extraction.
-//	                      Otherwise uses the rule-based FakeExtractor.
-//
-// Safety: the database name must NOT end in a production-like name. The tool
-// refuses to run if DATABASE_URL points at a database whose name contains
-// "prod". It also never logs credentials.
 package main
 
 import (
@@ -23,13 +6,16 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/config"
 	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
 	"github.com/ankitnegi-dev/Sahayak/internal/llm"
 	"github.com/ankitnegi-dev/Sahayak/internal/safety"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -50,7 +36,6 @@ func run() error {
 		return fmt.Errorf("DATABASE_URL is required")
 	}
 
-	// Safety: refuse to run against a production database.
 	if strings.Contains(strings.ToLower(cfg.DB.URL), "prod") {
 		return fmt.Errorf("refusing to run against a production database")
 	}
@@ -66,36 +51,77 @@ func run() error {
 		return fmt.Errorf("ping database: %w", err)
 	}
 
-	// Clean up test data from previous runs.
-	_, _ = pool.Exec(ctx, "DELETE FROM orders WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
-	_, _ = pool.Exec(ctx, "DELETE FROM conversations WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
-	_, _ = pool.Exec(ctx, "DELETE FROM saved_places WHERE user_id IN (SELECT id FROM users WHERE phone = '+919999999999')")
-	_, _ = pool.Exec(ctx, "DELETE FROM users WHERE phone = '+919999999999'")
-
-	// Create test user with saved places.
-	var userID string
-	err = pool.QueryRow(ctx,
-		"INSERT INTO users (phone, role, language) VALUES ('+919999999999', 'parent', 'hi') RETURNING id::text").Scan(&userID)
+	// Goose version check.
+	migrationCount, err := countMigrationFiles("migrations")
 	if err != nil {
-		return fmt.Errorf("create user: %w", err)
+		return fmt.Errorf("count migrations: %w", err)
+	}
+	var dbVersion int
+	err = pool.QueryRow(ctx, "SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = true").Scan(&dbVersion)
+	if err != nil {
+		return fmt.Errorf("read goose version: %w", err)
+	}
+	if dbVersion != migrationCount {
+		return fmt.Errorf("goose version mismatch: db=%d migrations=%d", dbVersion, migrationCount)
 	}
 
-	// Create a child user with an active family link.
-	var childUserID string
-	err = pool.QueryRow(ctx,
-		"INSERT INTO users (phone, role, language) VALUES ('+918888888888', 'child', 'hi') RETURNING id::text").Scan(&childUserID)
+	// Idempotent setup: GetOrCreateUserByPhone for parent and child.
+	parentUser, err := store.NewStore(pool).Queries().GetOrCreateUserByPhone(ctx, store.GetOrCreateUserByPhoneParams{
+		Phone:    "+919999999999",
+		Role:     "parent",
+		Language: "hi",
+	})
 	if err != nil {
-		return fmt.Errorf("create child: %w", err)
+		return fmt.Errorf("get/create parent: %w", err)
 	}
-	_, _ = pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childUserID, userID)
+	parentID := parentUser.ID.String()
 
+	childUser, err := store.NewStore(pool).Queries().GetOrCreateUserByPhone(ctx, store.GetOrCreateUserByPhoneParams{
+		Phone:    "+918888888888",
+		Role:     "child",
+		Language: "hi",
+	})
+	if err != nil {
+		return fmt.Errorf("get/create child: %w", err)
+	}
+	childID := childUser.ID.String()
+
+	// Upsert saved places.
 	places := map[string]string{"ghar": "123 Main Street", "mandir": "Temple Road"}
 	for label, addr := range places {
-		_, err := pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, $2, $3)", userID, label, addr)
+		_, err := store.NewStore(pool).Queries().UpsertSavedPlace(ctx, store.UpsertSavedPlaceParams{
+			UserID:  parentUser.ID,
+			Label:   label,
+			Address: addr,
+		})
 		if err != nil {
-			return fmt.Errorf("create place %s: %w", label, err)
+			return fmt.Errorf("upsert place %s: %w", label, err)
 		}
 	}
+
+	// Upsert active family link.
+	_, err = store.NewStore(pool).Queries().LinkFamily(ctx, store.LinkFamilyParams{
+		ChildID:  childUser.ID,
+		ParentID: parentUser.ID,
+		Status:   "active",
+	})
+	if err != nil {
+		return fmt.Errorf("link family: %w", err)
+	}
+
+	// Check link status.
+	links, _ := store.NewStore(pool).Queries().ListFamilyLinks(ctx, childUser.ID)
+	linkStatus := "none"
+	for _, l := range links {
+		if l.ParentID == parentUser.ID {
+			linkStatus = l.Status
+		}
+	}
+
+	fmt.Printf("Parent ID: %s\n", parentID)
+	fmt.Printf("Child ID:  %s\n", childID)
+	fmt.Printf("Family link status: %s\n", linkStatus)
+	fmt.Println("Saved places: ghar, mandir")
 
 	// Choose extractor.
 	var extractor llm.Extractor
@@ -107,12 +133,11 @@ func run() error {
 		fmt.Println("Using FakeExtractor (set ANTHROPIC_API_KEY for Claude)")
 	}
 
-	store := store.NewStore(pool)
-	safetyChecker := safety.NewChecker(store, safety.RealClock{}, safety.DefaultConfig())
-	engine := conversation.NewEngine(store, extractor, &conversation.FakeBooker{}, safetyChecker, &conversation.FakeNotifier{}, nil)
+	st := store.NewStore(pool)
+	safetyChecker := safety.NewChecker(st, safety.RealClock{}, safety.DefaultConfig())
+	chatNotifier := &ChatNotifier{}
+	engine := conversation.NewEngine(st, extractor, &conversation.FakeBooker{}, safetyChecker, chatNotifier, nil)
 
-	fmt.Printf("Test user created: %s\n", userID)
-	fmt.Println("Saved places: ghar, mandir")
 	fmt.Println("Type messages (or 'quit' to exit):")
 	fmt.Println()
 
@@ -133,55 +158,135 @@ func run() error {
 		// Handle /approve and /deny commands (acting as child).
 		if strings.HasPrefix(text, "/approve ") {
 			code := strings.TrimSpace(strings.TrimPrefix(text, "/approve "))
-			approval, err := engine.DecideApproval(ctx, childUserID, code, true)
+			approval, err := engine.DecideApproval(ctx, childID, code, true)
 			if err != nil {
 				fmt.Printf("ERROR: %v\n", err)
 			} else {
 				fmt.Printf("Approved: %s (pickup: %s, drop: %s)\n", approval.ShortCode, approval.Pickup, approval.Drop)
-				// Move the parent's conversation back to awaiting_confirmation.
-				// The engine will pick this up on the next message.
+			}
+			// Print any notifier messages.
+			for _, m := range chatNotifier.Drain() {
+				fmt.Printf("Notifier: %s\n", m)
 			}
 			continue
 		}
 		if strings.HasPrefix(text, "/deny ") {
 			code := strings.TrimSpace(strings.TrimPrefix(text, "/deny "))
-			approval, err := engine.DecideApproval(ctx, childUserID, code, false)
+			approval, err := engine.DecideApproval(ctx, childID, code, false)
 			if err != nil {
 				fmt.Printf("ERROR: %v\n", err)
 			} else {
 				fmt.Printf("Denied: %s\n", approval.ShortCode)
 			}
+			for _, m := range chatNotifier.Drain() {
+				fmt.Printf("Notifier: %s\n", m)
+			}
 			continue
 		}
 		if text == "/limits" {
-			// Show limits.
-			fmt.Println("Limits: (not yet implemented)")
+			// Print limits.
+			limits, err := st.Queries().GetLimits(ctx, parentUser.ID)
+			if err != nil {
+				// Use defaults.
+				fmt.Println("Limits: (defaults) per_ride=50000 paise, daily=150000 paise, hours=06-22, kill_switch=false")
+			} else {
+				fmt.Printf("Limits: per_ride=%d paise, daily=%d paise, hours=%d-%d, kill_switch=%v\n",
+					limits.PerRideCapPaise, limits.DailyCapPaise, limits.AllowedHoursStart, limits.AllowedHoursEnd, limits.KillSwitch)
+			}
+			// Spend today.
+			istStart := startOfISTDay(time.Now())
+			spend, _ := st.Queries().SumTodaySpend(ctx, store.SumTodaySpendParams{
+				UserID:    parentUser.ID,
+				CreatedAt: pgtype.Timestamptz{Time: istStart, Valid: true},
+			})
+			count, _ := st.Queries().CountTodayBookings(ctx, store.CountTodayBookingsParams{
+				UserID:    parentUser.ID,
+				CreatedAt: pgtype.Timestamptz{Time: istStart, Valid: true},
+			})
+			fmt.Printf("Spend today: %d paise, Bookings today: %d\n", spend, count)
 			continue
 		}
 		if strings.HasPrefix(text, "/killswitch") {
-			fmt.Println("Kill switch: (not yet implemented)")
+			parts := strings.Fields(text)
+			if len(parts) < 2 {
+				fmt.Println("Usage: /killswitch on|off")
+				continue
+			}
+			val := parts[1] == "on"
+			err := st.Queries().SetKillSwitch(ctx, store.SetKillSwitchParams{
+				UserID:     parentUser.ID,
+				KillSwitch: val,
+			})
+			if err != nil {
+				fmt.Printf("ERROR: %v\n", err)
+				continue
+			}
+			limits, _ := st.Queries().GetLimits(ctx, parentUser.ID)
+			fmt.Printf("Kill switch: %v\n", limits.KillSwitch)
 			continue
 		}
 		if text == "/reset" {
-			_, _ = pool.Exec(ctx, "UPDATE conversations SET state = 'idle', context = '{}' WHERE user_id = $1", userID)
-			_, _ = pool.Exec(ctx, "DELETE FROM orders WHERE user_id = $1", userID)
+			_, _ = pool.Exec(ctx, "UPDATE conversations SET state = 'idle', context = '{}' WHERE user_id = $1", parentID)
+			_, _ = pool.Exec(ctx, "DELETE FROM orders WHERE user_id = $1", parentID)
 			fmt.Println("Conversation reset to idle.")
 			continue
 		}
 
-		reply, err := engine.Handle(ctx, userID, text)
+		reply, err := engine.Handle(ctx, parentID, text)
 		if err != nil {
 			fmt.Printf("ERROR: %v\n", err)
 			continue
 		}
 		fmt.Printf("Bot: %s\n", reply.Text)
 
+		// Print any notifier messages.
+		for _, m := range chatNotifier.Drain() {
+			fmt.Printf("Notifier: %s\n", m)
+		}
+
 		// Show current state.
 		var state string
-		_ = pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", userID).Scan(&state)
+		_ = pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state)
 		fmt.Printf("  [state: %s]\n", state)
 	}
 
 	fmt.Println("Goodbye!")
 	return nil
 }
+
+func countMigrationFiles(dir string) (int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, e := range entries {
+		if !e.IsDir() && filepath.Ext(e.Name()) == ".sql" {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// ChatNotifier records and prints notifier messages.
+type ChatNotifier struct {
+	messages []string
+}
+
+func (n *ChatNotifier) Notify(_ context.Context, toUserID string, text string) error {
+	n.messages = append(n.messages, fmt.Sprintf("[%s] %s", toUserID, text))
+	return nil
+}
+
+func (n *ChatNotifier) Drain() []string {
+	msgs := n.messages
+	n.messages = nil
+	return msgs
+}
+
+func startOfISTDay(now time.Time) time.Time {
+	ist := time.FixedZone("IST", 5*3600+1800)
+	t := now.In(ist)
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, ist)
+}
+
