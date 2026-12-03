@@ -740,20 +740,36 @@ func (q *Queries) MarkMessageSeen(ctx context.Context, waMessageID string) (int6
 	return result.RowsAffected(), nil
 }
 
-const setKillSwitch = `-- name: SetKillSwitch :exec
-UPDATE limits
-SET kill_switch = $2, updated_at = now()
-WHERE user_id = $1
+const setKillSwitch = `-- name: SetKillSwitch :execrows
+INSERT INTO limits (user_id, per_ride_cap_paise, daily_cap_paise, allowed_hours_start, allowed_hours_end, kill_switch)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (user_id) DO UPDATE
+SET kill_switch = EXCLUDED.kill_switch,
+    updated_at = now()
 `
 
 type SetKillSwitchParams struct {
-	UserID     pgtype.UUID `db:"user_id" json:"user_id"`
-	KillSwitch bool        `db:"kill_switch" json:"kill_switch"`
+	UserID            pgtype.UUID `db:"user_id" json:"user_id"`
+	PerRideCapPaise   int64       `db:"per_ride_cap_paise" json:"per_ride_cap_paise"`
+	DailyCapPaise     int64       `db:"daily_cap_paise" json:"daily_cap_paise"`
+	AllowedHoursStart int16       `db:"allowed_hours_start" json:"allowed_hours_start"`
+	AllowedHoursEnd   int16       `db:"allowed_hours_end" json:"allowed_hours_end"`
+	KillSwitch        bool        `db:"kill_switch" json:"kill_switch"`
 }
 
-func (q *Queries) SetKillSwitch(ctx context.Context, arg SetKillSwitchParams) error {
-	_, err := q.db.Exec(ctx, setKillSwitch, arg.UserID, arg.KillSwitch)
-	return err
+func (q *Queries) SetKillSwitch(ctx context.Context, arg SetKillSwitchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setKillSwitch,
+		arg.UserID,
+		arg.PerRideCapPaise,
+		arg.DailyCapPaise,
+		arg.AllowedHoursStart,
+		arg.AllowedHoursEnd,
+		arg.KillSwitch,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const sumTodaySpend = `-- name: SumTodaySpend :one

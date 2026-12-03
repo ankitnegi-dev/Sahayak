@@ -52,10 +52,12 @@ SET per_ride_cap_paise = EXCLUDED.per_ride_cap_paise,
     updated_at = now()
 RETURNING user_id, per_ride_cap_paise, daily_cap_paise, allowed_hours_start, allowed_hours_end, kill_switch, updated_at;
 
--- name: SetKillSwitch :exec
-UPDATE limits
-SET kill_switch = $2, updated_at = now()
-WHERE user_id = $1;
+-- name: SetKillSwitch :execrows
+INSERT INTO limits (user_id, per_ride_cap_paise, daily_cap_paise, allowed_hours_start, allowed_hours_end, kill_switch)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (user_id) DO UPDATE
+SET kill_switch = EXCLUDED.kill_switch,
+    updated_at = now();
 
 -- name: GetConversation :one
 SELECT user_id, state, context, updated_at

@@ -12,6 +12,7 @@ import (
 
 	"github.com/ankitnegi-dev/Sahayak/internal/config"
 	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
+	"github.com/ankitnegi-dev/Sahayak/internal/limits"
 	"github.com/ankitnegi-dev/Sahayak/internal/llm"
 	"github.com/ankitnegi-dev/Sahayak/internal/safety"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
@@ -188,13 +189,16 @@ func run() error {
 		}
 		if text == "/limits" {
 			// Print limits.
-			limits, err := st.Queries().GetLimits(ctx, parentUser.ID)
+			row, err := st.Queries().GetLimits(ctx, parentUser.ID)
 			if err != nil {
-				// Use defaults.
-				fmt.Println("Limits: (defaults) per_ride=50000 paise, daily=150000 paise, hours=06-22, kill_switch=false")
+				// Use the same defaults the safety layer uses when no row exists.
+				defaults := safety.DefaultConfig()
+				fmt.Printf("Limits: (defaults) per_ride=%d paise, daily=%d paise, hours=%02d-%02d, kill_switch=false\n",
+					defaults.DefaultPerRideCapPaise, defaults.DefaultDailyCapPaise,
+					defaults.DefaultAllowedHoursStart, defaults.DefaultAllowedHoursEnd)
 			} else {
 				fmt.Printf("Limits: per_ride=%d paise, daily=%d paise, hours=%d-%d, kill_switch=%v\n",
-					limits.PerRideCapPaise, limits.DailyCapPaise, limits.AllowedHoursStart, limits.AllowedHoursEnd, limits.KillSwitch)
+					row.PerRideCapPaise, row.DailyCapPaise, row.AllowedHoursStart, row.AllowedHoursEnd, row.KillSwitch)
 			}
 			// Spend today.
 			istStart := startOfISTDay(time.Now())
@@ -224,16 +228,12 @@ func run() error {
 				continue
 			}
 			val := parts[1] == "on"
-			err := st.Queries().SetKillSwitch(ctx, store.SetKillSwitchParams{
-				UserID:     parentUser.ID,
-				KillSwitch: val,
-			})
+			row, err := limits.SetKillSwitch(ctx, st, parentID, val)
 			if err != nil {
 				fmt.Printf("ERROR: %v\n", err)
 				continue
 			}
-			limits, _ := st.Queries().GetLimits(ctx, parentUser.ID)
-			fmt.Printf("Kill switch: %v\n", limits.KillSwitch)
+			fmt.Printf("Kill switch: %v\n", row.KillSwitch)
 			continue
 		}
 		if text == "/reset" {
