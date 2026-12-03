@@ -817,3 +817,90 @@ needed explicit test coverage.
 2. Fail-closed: safety.Check returns Deny "safety_check_failed" on any
    store error or cancelled context, never Allow. Tested with cancelled
    context and closed pool.
+
+## ADR-043: Reset affects only the conversation, never history
+
+**Status:** Accepted
+
+**Context:** /reset deleted the parent's orders and ignored errors. Review
+found that reset must not destroy booking history, audit rows, saved
+places, limits, users or family links, and must not leave open approvals
+that can still be approved.
+
+**Decision:**
+
+1. Reset resets only the parent's conversation row to state 'idle' with an
+   empty context object. No other conversation is touched.
+
+2. Every open approval for the parent (status 'pending' or 'approved') is
+   voided with VoidApproval, the existing single-use query. Approval rows
+   are never deleted, so the audit trail remains.
+
+3. Orders, audit_log, saved_places, limits, users and family_links are not
+   modified. Reset runs in one transaction.
+
+4. cmd/chat contains no DELETE statements and no ignored errors. A future
+   /wipe, if ever added, must be a separate explicit command with a
+   confirmation step, the target database name printed, and a refusal when
+   the name contains "prod".
+
+## ADR-044: Kill switch upserts conservative defaults
+
+**Status:** Accepted
+
+**Context:** /killswitch used a plain UPDATE. When the parent had no limits
+row, zero rows were affected, the read failed, and the switch could not be
+turned on. The first safety check then fell back to in-memory defaults
+without a persisted row.
+
+**Decision:**
+
+1. SetKillSwitch lives in internal/limits and takes the store, so a future
+   dashboard can call the same function. cmd/chat only calls the helper.
+
+2. The query is a single UPSERT: insert the row with
+   safety.DefaultConfig values (per-ride cap, daily cap, allowed hours) or,
+   on conflict, update only kill_switch and updated_at. Existing custom
+   limits are preserved.
+
+3. The query uses :execrows. The helper checks rows affected, reads the row
+   back, and verifies the stored kill_switch equals the requested value.
+
+4. Tests cover: no row creates defaults, first safety check denies with the
+   "bookings switched off" message (not the family-approval message),
+   turning the switch off allows booking, repeated sets leave one row, and
+   custom limits survive toggling. A mutation check with a plain UPDATE
+   makes the no-row test fail.
+
+## ADR-045: Corrections re-run safety and debug prints are forbidden
+
+**Status:** Accepted
+
+**Context:** A transcript showed that after an approval, the parent sent a
+bare place name. The engine printed a DEBUG line, treated the place as a
+new pickup, replied "Updated pickup.", and left the conversation in
+awaiting_confirmation with an unsaved drop and no valid approval.
+
+**Decision:**
+
+1. In awaiting_approval and awaiting_confirmation, a bare place name is the
+   new drop. "X se" or "X se Y" sets the pickup (and drop when present).
+   The single-place-as-pickup rule in FakeExtractor applies only in idle
+   and awaiting_pickup. Commands are never treated as place names.
+
+2. A correction voids every open approval for the parent with
+   ListOpenApprovalsForUser plus VoidApproval, clears the request ID,
+   applies the new places, and runs the same completion and safety path as
+   a fresh request. An unsaved destination creates a new approval with a
+   new code and notifies the child; an all-saved request shows a fresh
+   confirmation. The parent always receives the change message first,
+   followed by the confirmation or waiting message.
+
+3. The engine never persists awaiting_confirmation with an unsaved
+   destination and no valid approval. The old code cannot be approved
+   after a correction.
+
+4. Debug output is removed. golangci-lint forbidigo forbids
+   fmt.Print/Printf/Println/print/println in internal and cmd, except the
+   explicit user-facing output helpers in cmd/chat and the asrbench report
+   line, which carry a narrow nolint with a reason.
