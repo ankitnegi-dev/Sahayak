@@ -4,6 +4,7 @@ run:
 linters:
   enable:
     - errcheck
+    - forbidigo
     - govet
     - staticcheck
     - unused
@@ -13,3 +14,6 @@ linters-settings:
   errcheck:
     check-type-assertions: true
     check-blank: false
+  forbidigo:
+    forbid:
+      - '^(fmt\.Print(|f|ln)|print|println)$'

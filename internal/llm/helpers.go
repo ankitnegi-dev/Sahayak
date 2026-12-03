@@ -28,6 +28,8 @@ func extractPlaces(text string) (pickup, drop string) {
 		if rest != "" {
 			drop = rest
 		}
+	} else if strings.HasSuffix(lower, " se") {
+		pickup = strings.TrimSpace(text[:len(text)-3])
 	}
 
 	// Pattern: "from X to Y"
@@ -58,4 +60,28 @@ func extractPlaces(text string) (pickup, drop string) {
 	}
 
 	return pickup, drop
+}
+
+// looksLikePlaceName reports whether text is likely a place name rather than
+// a command or an unknown phrase.
+func looksLikePlaceName(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, r := range lower {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	keywords := []string{
+		"ghar", "mandir", "hospital", "office", "station", "airport",
+		"market", "road", "marg", "nagar", "colony", "sector", "park",
+		"temple", "home", "school", "college", "chowk", "gate", "bagh",
+		"vihar", "puram", "enclave", "layout", "cross", "extension",
+	}
+	if containsAny(lower, keywords...) {
+		return true
+	}
+	return len(strings.Fields(lower)) >= 3
 }

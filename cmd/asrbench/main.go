@@ -111,7 +111,7 @@ func run() error {
 	report := asr.FormatTable(results, filepath.Base(filepath.Dir(manifestPath)))
 
 	if outputPath == "" {
-		fmt.Println(report)
+		fmt.Println(report) //nolint:forbidigo // CLI report output
 		return nil
 	}
 

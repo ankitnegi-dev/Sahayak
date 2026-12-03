@@ -62,6 +62,19 @@ func (FakeExtractor) Extract(_ context.Context, text string, convoContext string
 		return Intent{Action: ActionBookRide, Drop: original, Confidence: 0.9}, nil
 	}
 
+	// Corrections while awaiting approval or confirmation: a bare place name
+	// is the new drop; "X se" or "X se Y" sets the pickup (and drop).
+	if strings.Contains(convoContext, "state=awaiting_approval") || strings.Contains(convoContext, "state=awaiting_confirmation") {
+		p, d := extractPlaces(original)
+		if p != "" || d != "" {
+			return Intent{Action: ActionBookRide, Pickup: p, Drop: d, Confidence: 0.9}, nil
+		}
+		if looksLikePlaceName(original) {
+			return Intent{Action: ActionBookRide, Drop: original, Confidence: 0.9}, nil
+		}
+		return Intent{Action: ActionUnknown, Confidence: 0.3}, nil
+	}
+
 	// Book ride: look for cab/ride keywords.
 	if containsAny(text, "cab", "taxi", "ride", "auto", "rickshaw", "book") {
 		intent := Intent{Action: ActionBookRide, Confidence: 0.9}
@@ -74,7 +87,11 @@ func (FakeExtractor) Extract(_ context.Context, text string, convoContext string
 		intent := Intent{Action: ActionBookRide, Confidence: 0.9}
 		p, d := extractPlaces(original)
 		if p == "" && d == "" {
-			// Single place name with no "se" pattern: treat as pickup.
+			// A single place name is a pickup only in idle or awaiting_pickup.
+			// Other states handle place names as corrections (drop) above.
+			if !strings.Contains(convoContext, "state=idle") && !strings.Contains(convoContext, "state=awaiting_pickup") {
+				return Intent{Action: ActionUnknown, Confidence: 0.3}, nil
+			}
 			intent.Pickup = original
 		} else {
 			intent.Pickup = p

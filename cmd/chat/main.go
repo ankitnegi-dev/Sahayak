@@ -122,19 +122,19 @@ func run() error {
 		}
 	}
 
-	fmt.Printf("Parent ID: %s\n", parentID)
-	fmt.Printf("Child ID:  %s\n", childID)
-	fmt.Printf("Family link status: %s\n", linkStatus)
-	fmt.Println("Saved places: ghar, mandir")
+	printLine("Parent ID: %s", parentID)
+	printLine("Child ID:  %s", childID)
+	printLine("Family link status: %s", linkStatus)
+	printLine("Saved places: ghar, mandir")
 
 	// Choose extractor.
 	var extractor llm.Extractor
 	if cfg.Secrets.AnthropicAPIKey != "" {
 		extractor = llm.NewClaude(llm.ClaudeConfig{APIKey: cfg.Secrets.AnthropicAPIKey})
-		fmt.Println("Using Claude for intent extraction")
+		printLine("Using Claude for intent extraction")
 	} else {
 		extractor = llm.FakeExtractor{}
-		fmt.Println("Using FakeExtractor (set ANTHROPIC_API_KEY for Claude)")
+		printLine("Using FakeExtractor (set ANTHROPIC_API_KEY for Claude)")
 	}
 
 	st := store.NewStore(pool)
@@ -142,12 +142,12 @@ func run() error {
 	chatNotifier := &ChatNotifier{}
 	engine := conversation.NewEngine(st, extractor, &conversation.FakeBooker{}, safetyChecker, chatNotifier, nil)
 
-	fmt.Println("Type messages (or 'quit' to exit):")
-	fmt.Println()
+	printLine("Type messages (or 'quit' to exit):")
+	printLine("")
 
 	scanner := bufio.NewScanner(os.Stdin)
 	for {
-		fmt.Print("> ")
+		printPrompt()
 		if !scanner.Scan() {
 			break
 		}
@@ -164,13 +164,13 @@ func run() error {
 			code := strings.TrimSpace(strings.TrimPrefix(text, "/approve "))
 			approval, err := engine.DecideApproval(ctx, childID, code, true)
 			if err != nil {
-				fmt.Printf("ERROR: %v\n", err)
+				printError(err)
 			} else {
-				fmt.Printf("Approved: %s (pickup: %s, drop: %s)\n", approval.ShortCode, approval.Pickup, approval.Drop)
+				printLine("Approved: %s (pickup: %s, drop: %s)", approval.ShortCode, approval.Pickup, approval.Drop)
 			}
 			// Print any notifier messages.
 			for _, m := range chatNotifier.Drain() {
-				fmt.Printf("Notifier: %s\n", m)
+				printLine("Notifier: %s", m)
 			}
 			continue
 		}
@@ -178,12 +178,12 @@ func run() error {
 			code := strings.TrimSpace(strings.TrimPrefix(text, "/deny "))
 			approval, err := engine.DecideApproval(ctx, childID, code, false)
 			if err != nil {
-				fmt.Printf("ERROR: %v\n", err)
+				printError(err)
 			} else {
-				fmt.Printf("Denied: %s\n", approval.ShortCode)
+				printLine("Denied: %s", approval.ShortCode)
 			}
 			for _, m := range chatNotifier.Drain() {
-				fmt.Printf("Notifier: %s\n", m)
+				printLine("Notifier: %s", m)
 			}
 			continue
 		}
@@ -193,11 +193,11 @@ func run() error {
 			if err != nil {
 				// Use the same defaults the safety layer uses when no row exists.
 				defaults := safety.DefaultConfig()
-				fmt.Printf("Limits: (defaults) per_ride=%d paise, daily=%d paise, hours=%02d-%02d, kill_switch=false\n",
+				printLine("Limits: (defaults) per_ride=%d paise, daily=%d paise, hours=%02d-%02d, kill_switch=false",
 					defaults.DefaultPerRideCapPaise, defaults.DefaultDailyCapPaise,
 					defaults.DefaultAllowedHoursStart, defaults.DefaultAllowedHoursEnd)
 			} else {
-				fmt.Printf("Limits: per_ride=%d paise, daily=%d paise, hours=%d-%d, kill_switch=%v\n",
+				printLine("Limits: per_ride=%d paise, daily=%d paise, hours=%d-%d, kill_switch=%v",
 					row.PerRideCapPaise, row.DailyCapPaise, row.AllowedHoursStart, row.AllowedHoursEnd, row.KillSwitch)
 			}
 			// Spend today.
@@ -207,7 +207,7 @@ func run() error {
 				CreatedAt: pgtype.Timestamptz{Time: istStart, Valid: true},
 			})
 			if err != nil {
-				fmt.Printf("ERROR: %v\n", err)
+				printError(err)
 				continue
 			}
 			count, err := st.Queries().CountTodayBookings(ctx, store.CountTodayBookingsParams{
@@ -215,58 +215,58 @@ func run() error {
 				CreatedAt: pgtype.Timestamptz{Time: istStart, Valid: true},
 			})
 			if err != nil {
-				fmt.Printf("ERROR: %v\n", err)
+				printError(err)
 				continue
 			}
-			fmt.Printf("Spend today: %d paise, Bookings today: %d\n", spend, count)
+			printLine("Spend today: %d paise, Bookings today: %d", spend, count)
 			continue
 		}
 		if strings.HasPrefix(text, "/killswitch") {
 			parts := strings.Fields(text)
 			if len(parts) < 2 {
-				fmt.Println("Usage: /killswitch on|off")
+				printLine("Usage: /killswitch on|off")
 				continue
 			}
 			val := parts[1] == "on"
 			row, err := limits.SetKillSwitch(ctx, st, parentID, val)
 			if err != nil {
-				fmt.Printf("ERROR: %v\n", err)
+				printError(err)
 				continue
 			}
-			fmt.Printf("Kill switch: %v\n", row.KillSwitch)
+			printLine("Kill switch: %v", row.KillSwitch)
 			continue
 		}
 		if text == "/reset" {
 			if err := resetConversation(ctx, pool, parentID); err != nil {
-				fmt.Printf("ERROR: %v\n", err)
+				printError(err)
 				continue
 			}
-			fmt.Println("Conversation reset to idle.")
+			printLine("Conversation reset to idle.")
 			continue
 		}
 
 		reply, err := engine.Handle(ctx, parentID, text)
 		if err != nil {
-			fmt.Printf("ERROR: %v\n", err)
+			printError(err)
 			continue
 		}
-		fmt.Printf("Bot: %s\n", reply.Text)
+		printLine("Bot: %s", reply.Text)
 
 		// Print any notifier messages.
 		for _, m := range chatNotifier.Drain() {
-			fmt.Printf("Notifier: %s\n", m)
+			printLine("Notifier: %s", m)
 		}
 
 		// Show current state.
 		var state string
 		if err := pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state); err != nil {
-			fmt.Printf("ERROR: %v\n", err)
+			printError(err)
 			continue
 		}
-		fmt.Printf("  [state: %s]\n", state)
+		printLine("  [state: %s]", state)
 	}
 
-	fmt.Println("Goodbye!")
+	printLine("Goodbye!")
 	return nil
 }
 

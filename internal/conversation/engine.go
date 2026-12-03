@@ -539,8 +539,9 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 
 		// Active ride check already handled above (before place resolution).
 
-		// Handle awaiting_approval state.
-		if state == StateAwaitingApproval {
+		// Handle awaiting_approval state. A book-ride message is a correction,
+		// handled below, not a "still waiting" message.
+		if state == StateAwaitingApproval && intent.Action != llm.ActionBookRide {
 			// Cancel cancels the pending approval.
 			if intent.Action == llm.ActionCancel {
 				// Void the pending approval.
@@ -577,33 +578,24 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		}
 
 		// Correction in awaiting_approval or awaiting_confirmation: a message
-		// naming a place changes the request, voiding any pending approval.
-
+		// naming a place changes the request. The old approval is voided and
+		// safety runs again on the new request.
 		if (state == StateAwaitingApproval || state == StateAwaitingConfirmation) && intent.Action == llm.ActionBookRide {
-			// Void any pending approval for this user.
-			row, err := q.GetLatestApprovalByUser(ctx, pgtypeUUID(userID))
-			if err == nil && (row.Status == "pending" || row.Status == "approved") {
-				vrows, updateErr := q.VoidApproval(ctx, row.ID)
-				fmt.Printf("DEBUG void: status=%s vrows=%d err=%v\n", row.Status, vrows, updateErr)
-				if updateErr != nil {
-					slog.Warn("approval void failed", "error", updateErr)
-				}
-				// Notify child that the earlier request was cancelled.
-				if e.notifier != nil && row.ChildID.Valid {
-					if notifyErr := e.notifier.Notify(ctx, uuidToString(row.ChildID), "Earlier request cancelled by parent."); notifyErr != nil {
-						slog.Warn("notifier failed", "error", notifyErr)
-					}
-				}
+			if err := e.voidOpenApprovals(ctx, q, userID); err != nil {
+				return err
 			}
-			// Notify parent what changed.
-			if intent.Pickup != "" {
-				replyText = "Updated pickup. "
-			}
-			if intent.Drop != "" {
-				replyText = "Updated drop. "
-			}
-			// Clear the request ID so a new one is generated.
 			cc.RequestID = ""
+
+			changeText := correctionChangeText(intent)
+			nextState, replyText = e.handleBookRideIntent(StateIdle, intent, cc, lang)
+			if nextState == StateAwaitingConfirmation {
+				var evalErr error
+				nextState, replyText, evalErr = e.evaluateBookingSafety(ctx, q, userID, &cc, lang, now)
+				if evalErr != nil {
+					return evalErr
+				}
+			}
+			replyText = changeText + replyText
 		}
 
 		// Handle book_ride intent (collecting places).
@@ -620,88 +612,14 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			ns, rt := e.handleBookRideIntent(state, intent, cc, lang)
 			nextState = ns
 			replyText = rt
-			// Generate request ID when entering awaiting_confirmation.
-			if nextState == StateAwaitingConfirmation && cc.RequestID == "" {
-				cc.RequestID = newRequestID()
-			}
 
 			// Safety check when request becomes complete (both places resolved).
 			// This runs BEFORE showing the confirmation message.
 			if nextState == StateAwaitingConfirmation {
-				decision := e.safety.Check(ctx, safety.SafetyRequest{
-					UserID:       userID,
-					Pickup:       cc.Pickup,
-					Drop:         cc.Drop,
-					IsSavedPlace: cc.DropPlaceID != "",
-					FarePaise:    cc.FarePaise,
-					Now:          now,
-				})
-				switch decision.Type {
-				case safety.SafetyDeny:
-					nextState = StateIdle
-					replyText = replies.RenderSafetyDeny(lang, decision.Reason)
-					cc.RequestID = ""
-					if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
-						Actor:      userID,
-						Action:     "safety_deny",
-						EntityType: pgtypeText("conversation"),
-						EntityID:   pgtypeText(userID),
-						Details:    []byte(`{"reason":"` + decision.Reason + `"}`),
-					}); auditErr != nil {
-						return fmt.Errorf("append audit: %w", auditErr)
-					}
-				case safety.SafetyNeedsApproval:
-					// Create approval row.
-					childID := ActiveFamilyChild(ctx, q, userID)
-					if childID == "" {
-						nextState = StateError
-						replyText = replies.RenderSafetyDeny(lang, "no_approver")
-						cc.RequestID = ""
-					} else {
-						snapshot, marshalErr := json.Marshal(map[string]any{
-							"pickup":     cc.Pickup,
-							"drop":       cc.Drop,
-							"request_id": cc.RequestID,
-						})
-						if marshalErr != nil {
-							// Should never happen for this map.
-							slog.Warn("marshal snapshot failed", "error", marshalErr)
-						}
-						shortCode := newRequestID()[:6]
-						expiresAt := now.Add(15 * time.Minute)
-						_, err := q.CreateApproval(ctx, store.CreateApprovalParams{
-							UserID:        pgtypeUUID(userID),
-							ChildID:       pgtypeUUID(childID),
-							OrderSnapshot: snapshot,
-							Reason:        decision.Reason,
-							ShortCode:     shortCode,
-							CreatedAt:     pgtype.Timestamptz{Time: now, Valid: true},
-							ExpiresAt:     pgtype.Timestamptz{Time: expiresAt, Valid: true},
-						})
-						if err != nil {
-							nextState = StateError
-							replyText = replies.RenderBookingFailed(lang)
-							cc.RequestID = ""
-							return fmt.Errorf("create approval: %w", err)
-						} else {
-							nextState = StateAwaitingApproval
-							replyText = replies.RenderApprovalNeeded(lang)
-							if e.notifier != nil {
-								if notifyErr := e.notifier.Notify(ctx, childID, "Approval needed: "+decision.Reason+" (code: "+shortCode+")"); notifyErr != nil {
-									slog.Warn("notifier failed", "error", notifyErr)
-								}
-							}
-							if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
-								Actor:      userID,
-								Action:     "safety_needs_approval",
-								EntityType: pgtypeText("conversation"),
-								EntityID:   pgtypeText(userID),
-								Details:    []byte(`{"reason":"` + decision.Reason + `","code":"` + shortCode + `"}`),
-							}); auditErr != nil {
-								return fmt.Errorf("append audit: %w", auditErr)
-							}
-						}
-					}
+				var evalErr error
+				nextState, replyText, evalErr = e.evaluateBookingSafety(ctx, q, userID, &cc, lang, now)
+				if evalErr != nil {
+					return evalErr
 				}
 			}
 
@@ -943,6 +861,138 @@ func (e *Engine) handleBookRideIntent(state State, intent llm.Intent, cc Convers
 		return StateAwaitingConfirmation, replies.RenderUnknown(lang)
 	default:
 		return state, replies.RenderUnknown(lang)
+	}
+}
+
+// evaluateBookingSafety runs the safety check for a complete request. It may
+// create an approval row and notify the child. It returns the next state and
+// reply text.
+func (e *Engine) evaluateBookingSafety(ctx context.Context, q *store.Queries, userID string, cc *ConversationContext, lang replies.Language, now time.Time) (State, string, error) {
+	if cc.RequestID == "" {
+		cc.RequestID = newRequestID()
+	}
+
+	decision := e.safety.Check(ctx, safety.SafetyRequest{
+		UserID:       userID,
+		Pickup:       cc.Pickup,
+		Drop:         cc.Drop,
+		IsSavedPlace: cc.DropPlaceID != "",
+		FarePaise:    cc.FarePaise,
+		Now:          now,
+	})
+
+	switch decision.Type {
+	case safety.SafetyDeny:
+		cc.RequestID = ""
+		details, marshalErr := json.Marshal(map[string]any{"reason": decision.Reason})
+		if marshalErr != nil {
+			return StateIdle, "", fmt.Errorf("marshal audit: %w", marshalErr)
+		}
+		if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
+			Actor:      userID,
+			Action:     "safety_deny",
+			EntityType: pgtypeText("conversation"),
+			EntityID:   pgtypeText(userID),
+			Details:    details,
+		}); auditErr != nil {
+			return StateIdle, "", fmt.Errorf("append audit: %w", auditErr)
+		}
+		return StateIdle, replies.RenderSafetyDeny(lang, decision.Reason), nil
+
+	case safety.SafetyNeedsApproval:
+		childID := ActiveFamilyChild(ctx, q, userID)
+		if childID == "" {
+			cc.RequestID = ""
+			return StateError, replies.RenderSafetyDeny(lang, "no_approver"), nil
+		}
+
+		snapshot, marshalErr := json.Marshal(map[string]any{
+			"pickup":     cc.Pickup,
+			"drop":       cc.Drop,
+			"request_id": cc.RequestID,
+		})
+		if marshalErr != nil {
+			return StateError, replies.RenderBookingFailed(lang), fmt.Errorf("marshal snapshot: %w", marshalErr)
+		}
+
+		shortCode := newRequestID()[:6]
+		expiresAt := now.Add(15 * time.Minute)
+		if _, err := q.CreateApproval(ctx, store.CreateApprovalParams{
+			UserID:        pgtypeUUID(userID),
+			ChildID:       pgtypeUUID(childID),
+			OrderSnapshot: snapshot,
+			Reason:        decision.Reason,
+			ShortCode:     shortCode,
+			CreatedAt:     pgtype.Timestamptz{Time: now, Valid: true},
+			ExpiresAt:     pgtype.Timestamptz{Time: expiresAt, Valid: true},
+		}); err != nil {
+			cc.RequestID = ""
+			return StateError, replies.RenderBookingFailed(lang), fmt.Errorf("create approval: %w", err)
+		}
+
+		if e.notifier != nil {
+			if notifyErr := e.notifier.Notify(ctx, childID, "Approval needed: "+decision.Reason+" (code: "+shortCode+")"); notifyErr != nil {
+				slog.Warn("notifier failed", "error", notifyErr)
+			}
+		}
+
+		details, marshalErr := json.Marshal(map[string]any{
+			"reason": decision.Reason,
+			"code":   shortCode,
+		})
+		if marshalErr != nil {
+			return StateAwaitingApproval, "", fmt.Errorf("marshal audit: %w", marshalErr)
+		}
+		if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
+			Actor:      userID,
+			Action:     "safety_needs_approval",
+			EntityType: pgtypeText("conversation"),
+			EntityID:   pgtypeText(userID),
+			Details:    details,
+		}); auditErr != nil {
+			return StateAwaitingApproval, "", fmt.Errorf("append audit: %w", auditErr)
+		}
+		return StateAwaitingApproval, replies.RenderApprovalNeeded(lang), nil
+
+	default:
+		return StateAwaitingConfirmation, replies.RenderConfirm(lang, cc.Pickup, cc.Drop, cc.FarePaise), nil
+	}
+}
+
+// voidOpenApprovals voids every pending or approved approval for the user.
+func (e *Engine) voidOpenApprovals(ctx context.Context, q *store.Queries, userID string) error {
+	approvals, err := q.ListOpenApprovalsForUser(ctx, pgtypeUUID(userID))
+	if err != nil {
+		return fmt.Errorf("list open approvals: %w", err)
+	}
+	for _, approval := range approvals {
+		rows, err := q.VoidApproval(ctx, approval.ID)
+		if err != nil {
+			return fmt.Errorf("void approval: %w", err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("void approval: no open approval")
+		}
+		if e.notifier != nil && approval.ChildID.Valid {
+			if notifyErr := e.notifier.Notify(ctx, uuidToString(approval.ChildID), "Earlier request cancelled by parent."); notifyErr != nil {
+				slog.Warn("notifier failed", "error", notifyErr)
+			}
+		}
+	}
+	return nil
+}
+
+// correctionChangeText describes what the parent changed.
+func correctionChangeText(intent llm.Intent) string {
+	switch {
+	case intent.Pickup != "" && intent.Drop != "":
+		return "Updated pickup and drop. "
+	case intent.Pickup != "":
+		return "Updated pickup. "
+	case intent.Drop != "":
+		return "Updated drop. "
+	default:
+		return "Updated request. "
 	}
 }
 
