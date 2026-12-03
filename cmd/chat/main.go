@@ -110,7 +110,10 @@ func run() error {
 	}
 
 	// Check link status.
-	links, _ := store.NewStore(pool).Queries().ListFamilyLinks(ctx, childUser.ID)
+	links, err := store.NewStore(pool).Queries().ListFamilyLinks(ctx, childUser.ID)
+	if err != nil {
+		return fmt.Errorf("list family links: %w", err)
+	}
 	linkStatus := "none"
 	for _, l := range links {
 		if l.ParentID == parentUser.ID {
@@ -195,14 +198,22 @@ func run() error {
 			}
 			// Spend today.
 			istStart := startOfISTDay(time.Now())
-			spend, _ := st.Queries().SumTodaySpend(ctx, store.SumTodaySpendParams{
+			spend, err := st.Queries().SumTodaySpend(ctx, store.SumTodaySpendParams{
 				UserID:    parentUser.ID,
 				CreatedAt: pgtype.Timestamptz{Time: istStart, Valid: true},
 			})
-			count, _ := st.Queries().CountTodayBookings(ctx, store.CountTodayBookingsParams{
+			if err != nil {
+				fmt.Printf("ERROR: %v\n", err)
+				continue
+			}
+			count, err := st.Queries().CountTodayBookings(ctx, store.CountTodayBookingsParams{
 				UserID:    parentUser.ID,
 				CreatedAt: pgtype.Timestamptz{Time: istStart, Valid: true},
 			})
+			if err != nil {
+				fmt.Printf("ERROR: %v\n", err)
+				continue
+			}
 			fmt.Printf("Spend today: %d paise, Bookings today: %d\n", spend, count)
 			continue
 		}
@@ -226,8 +237,10 @@ func run() error {
 			continue
 		}
 		if text == "/reset" {
-			_, _ = pool.Exec(ctx, "UPDATE conversations SET state = 'idle', context = '{}' WHERE user_id = $1", parentID)
-			_, _ = pool.Exec(ctx, "DELETE FROM orders WHERE user_id = $1", parentID)
+			if err := resetConversation(ctx, pool, parentID); err != nil {
+				fmt.Printf("ERROR: %v\n", err)
+				continue
+			}
 			fmt.Println("Conversation reset to idle.")
 			continue
 		}
@@ -246,7 +259,10 @@ func run() error {
 
 		// Show current state.
 		var state string
-		_ = pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state)
+		if err := pool.QueryRow(ctx, "SELECT state FROM conversations WHERE user_id = $1", parentID).Scan(&state); err != nil {
+			fmt.Printf("ERROR: %v\n", err)
+			continue
+		}
 		fmt.Printf("  [state: %s]\n", state)
 	}
 
@@ -289,4 +305,3 @@ func startOfISTDay(now time.Time) time.Time {
 	t := now.In(ist)
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, ist)
 }
-

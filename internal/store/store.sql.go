@@ -567,6 +567,44 @@ func (q *Queries) ListFamilyLinks(ctx context.Context, childID pgtype.UUID) ([]F
 	return items, nil
 }
 
+const listOpenApprovalsForUser = `-- name: ListOpenApprovalsForUser :many
+SELECT id, user_id, child_id, order_snapshot, reason, status, short_code, created_at, expires_at, decided_at
+FROM approvals
+WHERE user_id = $1 AND status IN ('pending', 'approved')
+ORDER BY created_at DESC
+`
+
+func (q *Queries) ListOpenApprovalsForUser(ctx context.Context, userID pgtype.UUID) ([]Approval, error) {
+	rows, err := q.db.Query(ctx, listOpenApprovalsForUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Approval{}
+	for rows.Next() {
+		var i Approval
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.ChildID,
+			&i.OrderSnapshot,
+			&i.Reason,
+			&i.Status,
+			&i.ShortCode,
+			&i.CreatedAt,
+			&i.ExpiresAt,
+			&i.DecidedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOrdersByUser = `-- name: ListOrdersByUser :many
 SELECT id, user_id, type, status, pickup, drop_location, amount_paise, provider, provider_ref, idempotency_key, created_at, updated_at
 FROM orders
