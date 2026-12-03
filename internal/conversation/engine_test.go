@@ -1758,6 +1758,7 @@ func TestApproval_VoidDeniedOrExpiredRejected(t *testing.T) {
 	pool.QueryRow(ctx, "SELECT status FROM approvals WHERE short_code = $1", code).Scan(&status)
 	require.Equal(t, "denied", status)
 }
+
 // fakeClock is an injectable clock for tests.
 type fakeClock struct {
 	now time.Time

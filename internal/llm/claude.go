@@ -37,7 +37,6 @@ func NewClaude(cfg ClaudeConfig) *Claude {
 // Name returns the extractor name.
 func (c *Claude) Name() string { return "claude" }
 
-
 // systemPrompt is the system prompt. User text is NEVER included here.
 const systemPrompt = `You are an intent extractor for a WhatsApp cab-booking assistant for elderly parents in India.
 

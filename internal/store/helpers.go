@@ -17,4 +17,3 @@ func pgtypeText(s string) pgtype.Text {
 }
 
 // uuidToString converts a pgtype.UUID to its string form.
-
