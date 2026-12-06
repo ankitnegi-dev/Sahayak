@@ -31,6 +31,12 @@ type AuditLog struct {
 	CreatedAt  pgtype.Timestamptz `db:"created_at" json:"created_at"`
 }
 
+type BookingRequest struct {
+	UserID    pgtype.UUID        `db:"user_id" json:"user_id"`
+	RequestID string             `db:"request_id" json:"request_id"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+}
+
 type Conversation struct {
 	UserID    pgtype.UUID        `db:"user_id" json:"user_id"`
 	State     string             `db:"state" json:"state"`

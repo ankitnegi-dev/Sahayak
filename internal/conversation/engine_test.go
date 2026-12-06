@@ -4,6 +4,7 @@ package conversation
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -34,7 +35,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 func cleanDB(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
-	tables := []string{"orders", "processed_messages", "conversations", "limits", "saved_places", "family_links", "users"}
+	tables := []string{"booking_requests", "orders", "processed_messages", "conversations", "limits", "saved_places", "family_links", "users"}
 	for _, table := range tables {
 		_, err := pool.Exec(ctx, "TRUNCATE TABLE "+table+" CASCADE")
 		require.NoError(t, err)
@@ -1779,3 +1780,508 @@ func (garbageExtractor) Extract(_ context.Context, text string, _ string) (llm.I
 }
 
 func (garbageExtractor) Name() string { return "garbage" }
+
+// testChild creates a child user linked to the parent and returns the child ID.
+func testChild(t *testing.T, pool *pgxpool.Pool, phone, parentID string) string {
+	t.Helper()
+	ctx := context.Background()
+	var childID string
+	err := pool.QueryRow(ctx, "INSERT INTO users (phone, role, language) VALUES ($1, 'child', 'hi') RETURNING id::text", phone).Scan(&childID)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+	require.NoError(t, err)
+	return childID
+}
+
+// TestEngine_TranscriptCorrectionDoesNotTriggerRapidBookings reproduces the
+// field transcript: a request needs approval, the child approves it, and the
+// parent then corrects the drop to a saved place. The correction is the same
+// request and must not be counted as a rapid repeat.
+func TestEngine_TranscriptCorrectionDoesNotTriggerRapidBookings(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := testUser(t, pool, "+919812345679", map[string]string{
+		"ghar":   "123 Main St",
+		"mandir": "Temple Rd",
+	})
+	childID := testChild(t, pool, "+919812345680", userID)
+
+	// Limits that do not themselves require approval.
+	_, err := pool.Exec(ctx, `INSERT INTO limits
+		(user_id, per_ride_cap_paise, daily_cap_paise, allowed_hours_start, allowed_hours_end)
+		VALUES ($1, 100000, 1000000, 0, 0)`, userID)
+	require.NoError(t, err)
+
+	// The transcript had earlier rides in the same window. Current rapid
+	// detection counts these orders; the fix must count requests instead.
+	for i := 0; i < 2; i++ {
+		_, err = pool.Exec(ctx, `INSERT INTO orders
+			(user_id, type, status, amount_paise, idempotency_key, created_at)
+			VALUES ($1, 'ride', 'completed', 1000, $2, now() - interval '5 minutes')`,
+			userID, "transcript-prior-"+string(rune('a'+i)))
+		require.NoError(t, err)
+	}
+
+	clock := &fakeClock{now: time.Now()}
+	s := store.NewStore(pool)
+	engine := NewEngine(s, llm.FakeExtractor{}, &FakeBooker{},
+		safety.NewChecker(s, safety.RealClock{}, safety.DefaultConfig()), &FakeNotifier{}, clock)
+
+	// Request A: an unsaved destination needs approval.
+	reply, err := engine.Handle(ctx, userID, "ghar se City Hospital Road jaana hai")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "family")
+
+	var code string
+	err = pool.QueryRow(ctx, `SELECT short_code FROM approvals
+		WHERE user_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT 1`, userID).Scan(&code)
+	require.NoError(t, err)
+
+	// The child approves A.
+	_, err = engine.DecideApproval(ctx, childID, code, true)
+	require.NoError(t, err)
+
+	// The parent corrects the drop to the saved place "mandir". This is the
+	// same request, not a new one.
+	reply, err = engine.Handle(ctx, userID, "mandir")
+	require.NoError(t, err)
+
+	require.NotContains(t, reply.Text, "family",
+		"a correction must not create a rapid_bookings approval")
+	require.Contains(t, reply.Text, "Pickup")
+	require.Contains(t, reply.Text, "Drop")
+
+	var pendingRapid int
+	err = pool.QueryRow(ctx, `SELECT count(*) FROM approvals
+		WHERE user_id = $1 AND status = 'pending' AND reason = 'rapid_bookings'`, userID).Scan(&pendingRapid)
+	require.NoError(t, err)
+	require.Equal(t, 0, pendingRapid,
+		"a correction of the same request must not need a rapid_bookings approval")
+}
+
+func testUserWithLanguage(t *testing.T, pool *pgxpool.Pool, phone, language string, places map[string]string) string {
+	t.Helper()
+	ctx := context.Background()
+	var userID string
+	err := pool.QueryRow(ctx, "INSERT INTO users (phone, role, language) VALUES ($1, 'parent', $2) RETURNING id::text", phone, language).Scan(&userID)
+	require.NoError(t, err)
+	for label, addr := range places {
+		_, err := pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, $2, $3)", userID, label, addr)
+		require.NoError(t, err)
+	}
+	return userID
+}
+
+func setPermissiveLimits(t *testing.T, pool *pgxpool.Pool, userID string) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(), `INSERT INTO limits
+		(user_id, per_ride_cap_paise, daily_cap_paise, allowed_hours_start, allowed_hours_end)
+		VALUES ($1, 100000, 1000000, 0, 0)`, userID)
+	require.NoError(t, err)
+}
+
+func conversationState(t *testing.T, pool *pgxpool.Pool, userID string) string {
+	t.Helper()
+	var state string
+	err := pool.QueryRow(context.Background(), "SELECT state FROM conversations WHERE user_id = $1", userID).Scan(&state)
+	require.NoError(t, err)
+	return state
+}
+
+func countRows(t *testing.T, pool *pgxpool.Pool, query string, args ...any) int {
+	t.Helper()
+	var n int
+	err := pool.QueryRow(context.Background(), query, args...).Scan(&n)
+	require.NoError(t, err)
+	return n
+}
+
+func testSafetyEngine(t *testing.T, pool *pgxpool.Pool, clock safety.Clock) *Engine {
+	t.Helper()
+	s := store.NewStore(pool)
+	return NewEngine(s, llm.FakeExtractor{}, &FakeBooker{},
+		safety.NewChecker(s, safety.RealClock{}, safety.DefaultConfig()), &FakeNotifier{}, clock)
+}
+
+func TestEngine_ActiveRideUnrecognisedMessages(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	cases := []struct {
+		name     string
+		language string
+		phone    string
+		want     string
+	}{
+		{"hindi", "hi", "+919812345681", "Aapki ride already book hai."},
+		{"english", "en", "+919812345682", "Your ride is already booked."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			userID := testUserWithLanguage(t, pool, tc.phone, tc.language, map[string]string{
+				"ghar":   "123 Main St",
+				"mandir": "Temple Rd",
+			})
+			engine := testEngine(t, pool, llm.FakeExtractor{})
+
+			_, err := engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+			require.NoError(t, err)
+			reply, err := engine.Handle(ctx, userID, "haan")
+			require.NoError(t, err)
+			require.Contains(t, reply.Text, "book")
+			require.Equal(t, "active_ride", conversationState(t, pool, userID))
+
+			for _, message := range []string{"mandir", "mandir jaana hai", "kuch bhi bakwas"} {
+				reply, err = engine.Handle(ctx, userID, message)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, reply.Text, "message %q", message)
+				require.Equal(t, "active_ride", conversationState(t, pool, userID), "message %q", message)
+			}
+
+			require.Equal(t, 1, countRows(t, pool, "SELECT count(*) FROM orders WHERE user_id = $1", userID))
+			require.Equal(t, 0, countRows(t, pool, "SELECT count(*) FROM approvals WHERE user_id = $1", userID))
+		})
+	}
+}
+
+func TestEngine_BookingUnrecognisedMessages(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	cases := []struct {
+		name     string
+		language string
+		phone    string
+		want     string
+	}{
+		{"hindi", "hi", "+919812345683", "Booking chal rahi hai, ruko."},
+		{"english", "en", "+919812345684", "Booking in progress, please wait."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			userID := testUserWithLanguage(t, pool, tc.phone, tc.language, map[string]string{
+				"ghar":   "123 Main St",
+				"mandir": "Temple Rd",
+			})
+			booker := &FakeBooker{Err: errors.New("provider timeout")}
+			engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, booker,
+				PermissiveSafety{}, &FakeNotifier{}, nil)
+
+			_, err := engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+			require.NoError(t, err)
+			_, err = engine.Handle(ctx, userID, "haan")
+			require.NoError(t, err)
+			require.Equal(t, "booking", conversationState(t, pool, userID))
+			require.Equal(t, 1, booker.BookCalls)
+
+			for _, message := range []string{"mandir", "mandir jaana hai", "kuch bhi bakwas"} {
+				reply, err := engine.Handle(ctx, userID, message)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, reply.Text, "message %q", message)
+				require.Equal(t, "booking", conversationState(t, pool, userID), "message %q", message)
+			}
+
+			require.Equal(t, 1, booker.BookCalls)
+			require.Equal(t, 1, countRows(t, pool, "SELECT count(*) FROM orders WHERE user_id = $1", userID))
+		})
+	}
+}
+
+func TestEngine_CancelAndHelpDuringRideAndBooking(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	t.Run("active_ride", func(t *testing.T) {
+		userID := testUser(t, pool, "+919812345685", map[string]string{
+			"ghar":   "123 Main St",
+			"mandir": "Temple Rd",
+		})
+		engine := testEngine(t, pool, llm.FakeExtractor{})
+		engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+		engine.Handle(ctx, userID, "haan")
+		require.Equal(t, "active_ride", conversationState(t, pool, userID))
+
+		reply, err := engine.Handle(ctx, userID, "help")
+		require.NoError(t, err)
+		require.Contains(t, reply.Text, "cab book")
+		require.Equal(t, "active_ride", conversationState(t, pool, userID))
+
+		reply, err = engine.Handle(ctx, userID, "cancel")
+		require.NoError(t, err)
+		require.Contains(t, reply.Text, "cancel nahi ho sakta")
+		require.Equal(t, "active_ride", conversationState(t, pool, userID))
+	})
+
+	t.Run("booking", func(t *testing.T) {
+		userID := testUser(t, pool, "+919812345686", map[string]string{
+			"ghar":   "123 Main St",
+			"mandir": "Temple Rd",
+		})
+		booker := &FakeBooker{Err: errors.New("provider timeout")}
+		engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, booker,
+			PermissiveSafety{}, &FakeNotifier{}, nil)
+		engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+		engine.Handle(ctx, userID, "haan")
+		require.Equal(t, "booking", conversationState(t, pool, userID))
+
+		reply, err := engine.Handle(ctx, userID, "help")
+		require.NoError(t, err)
+		require.Contains(t, reply.Text, "cab book")
+		require.Equal(t, "booking", conversationState(t, pool, userID))
+
+		reply, err = engine.Handle(ctx, userID, "cancel")
+		require.NoError(t, err)
+		require.Contains(t, reply.Text, "cancel nahi ho sakta abhi")
+		require.Equal(t, "booking", conversationState(t, pool, userID))
+	})
+}
+
+func TestEngine_ActiveRideTimeoutRunsBeforeGuard(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := testUser(t, pool, "+919812345687", map[string]string{
+		"ghar":   "123 Main St",
+		"mandir": "Temple Rd",
+	})
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{},
+		PermissiveSafety{}, &FakeNotifier{}, clock)
+
+	engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	engine.Handle(ctx, userID, "haan")
+	require.Equal(t, "active_ride", conversationState(t, pool, userID))
+
+	clock.now = clock.now.Add(3*time.Hour + time.Minute)
+	reply, err := engine.Handle(ctx, userID, "kuch bhi bakwas")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "Samajh nahi aaya")
+	require.Equal(t, "idle", conversationState(t, pool, userID))
+}
+
+func TestEngine_BookingTimeoutRunsBeforeGuard(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := testUser(t, pool, "+919812345688", map[string]string{
+		"ghar":   "123 Main St",
+		"mandir": "Temple Rd",
+	})
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	booker := &FakeBooker{Err: errors.New("provider timeout")}
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, booker,
+		PermissiveSafety{}, &FakeNotifier{}, clock)
+
+	engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	engine.Handle(ctx, userID, "haan")
+	require.Equal(t, "booking", conversationState(t, pool, userID))
+
+	clock.now = clock.now.Add(5*time.Minute + time.Second)
+	reply, err := engine.Handle(ctx, userID, "kuch bhi bakwas")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "Samajh nahi aaya")
+	require.Equal(t, "idle", conversationState(t, pool, userID))
+}
+
+func TestEngine_CorrectionsDoNotCountAsNewRequests(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := testUser(t, pool, "+919812345689", map[string]string{
+		"ghar":     "123 Main St",
+		"mandir":   "Temple Rd",
+		"school":   "School Rd",
+		"hospital": "Hospital Rd",
+	})
+	_ = testChild(t, pool, "+919812345690", userID)
+	setPermissiveLimits(t, pool, userID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	engine := testSafetyEngine(t, pool, clock)
+
+	reply, err := engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "Pickup")
+	require.Equal(t, "awaiting_confirmation", conversationState(t, pool, userID))
+
+	// The request ID exists and was recorded before the first safety check.
+	var contextRequestID string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT context->>'request_id' FROM conversations
+		WHERE user_id = $1`, userID).Scan(&contextRequestID))
+	require.NotEmpty(t, contextRequestID)
+	var recordedRequestID string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT request_id FROM booking_requests
+		WHERE user_id = $1`, userID).Scan(&recordedRequestID))
+	require.Equal(t, contextRequestID, recordedRequestID,
+		"the request ID is recorded before the first safety check")
+
+	for _, place := range []string{"school", "hospital"} {
+		reply, err = engine.Handle(ctx, userID, place)
+		require.NoError(t, err)
+		require.Contains(t, reply.Text, "Pickup", "correction %q should confirm", place)
+		require.NotContains(t, reply.Text, "family", "correction %q must not need approval", place)
+		require.Equal(t, "awaiting_confirmation", conversationState(t, pool, userID))
+	}
+
+	require.Equal(t, 1, countRows(t, pool, "SELECT count(*) FROM booking_requests WHERE user_id = $1", userID),
+		"one request ID, not one per correction")
+	require.Equal(t, 0, countRows(t, pool, "SELECT count(*) FROM approvals WHERE user_id = $1", userID))
+}
+
+func TestEngine_ConfirmWithMissingRequestIDStillRecords(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := testUser(t, pool, "+919812345695", map[string]string{
+		"ghar":   "123 Main St",
+		"mandir": "Temple Rd",
+	})
+	setPermissiveLimits(t, pool, userID)
+	engine := testEngine(t, pool, llm.FakeExtractor{})
+
+	_, err := engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	require.NoError(t, err)
+	require.Equal(t, "awaiting_confirmation", conversationState(t, pool, userID))
+
+	// Simulate an in-flight conversation from before booking_requests existed:
+	// no request ID and no recorded request. The confirm path must generate
+	// one and record it; an empty ID is never skipped.
+	_, err = pool.Exec(ctx, "UPDATE conversations SET context = context - 'request_id' WHERE user_id = $1", userID)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "DELETE FROM booking_requests WHERE user_id = $1", userID)
+	require.NoError(t, err)
+
+	reply, err := engine.Handle(ctx, userID, "haan")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "book")
+	require.Equal(t, 1, countRows(t, pool, "SELECT count(*) FROM booking_requests WHERE user_id = $1", userID),
+		"a missing request ID is generated and recorded, never skipped")
+}
+
+func TestEngine_ThreeDistinctRequestsTriggerRapidBookings(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := testUser(t, pool, "+919812345691", map[string]string{
+		"ghar":   "123 Main St",
+		"mandir": "Temple Rd",
+	})
+	_ = testChild(t, pool, "+919812345692", userID)
+	setPermissiveLimits(t, pool, userID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	engine := testSafetyEngine(t, pool, clock)
+
+	for i := 0; i < 2; i++ {
+		reply, err := engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+		require.NoError(t, err)
+		require.Contains(t, reply.Text, "Pickup")
+		reply, err = engine.Handle(ctx, userID, "nahi")
+		require.NoError(t, err)
+		require.Contains(t, reply.Text, "cancel")
+		require.Equal(t, "cancelled", conversationState(t, pool, userID))
+	}
+
+	reply, err := engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "family", "the third distinct request needs approval")
+	require.Equal(t, "awaiting_approval", conversationState(t, pool, userID))
+
+	var reason string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT reason FROM approvals
+		WHERE user_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT 1`, userID).Scan(&reason))
+	require.Equal(t, "rapid_bookings", reason)
+}
+
+func TestEngine_CorrectionVoidsEarlierApproval(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := testUser(t, pool, "+919812345693", map[string]string{
+		"ghar": "123 Main St",
+	})
+	childID := testChild(t, pool, "+919812345694", userID)
+	setPermissiveLimits(t, pool, userID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	s := store.NewStore(pool)
+	checker := safety.NewChecker(s, safety.RealClock{}, safety.DefaultConfig())
+	engine := NewEngine(s, llm.FakeExtractor{}, &FakeBooker{}, checker, &FakeNotifier{}, clock)
+
+	// Request A needs approval because it is unsaved.
+	reply, err := engine.Handle(ctx, userID, "ghar se City Hospital Road jaana hai")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "family")
+
+	var firstID, firstCode, firstRequestID string
+	err = pool.QueryRow(ctx, `SELECT id::text, short_code, order_snapshot->>'request_id'
+		FROM approvals WHERE user_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT 1`, userID).
+		Scan(&firstID, &firstCode, &firstRequestID)
+	require.NoError(t, err)
+
+	_, err = engine.DecideApproval(ctx, childID, firstCode, true)
+	require.NoError(t, err)
+
+	// A -> B: the first approval must be voided.
+	clock.now = clock.now.Add(time.Minute)
+	reply, err = engine.Handle(ctx, userID, "Old Market Lane")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "family")
+
+	var firstStatus string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT status FROM approvals WHERE id = $1`, firstID).Scan(&firstStatus))
+	require.Equal(t, "void", firstStatus)
+
+	// B -> A: the second approval is voided, a third is created for A.
+	clock.now = clock.now.Add(time.Minute)
+	reply, err = engine.Handle(ctx, userID, "City Hospital Road")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "family")
+
+	var thirdID, thirdCode, thirdRequestID string
+	err = pool.QueryRow(ctx, `SELECT id::text, short_code, order_snapshot->>'request_id'
+		FROM approvals WHERE user_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT 1`, userID).
+		Scan(&thirdID, &thirdCode, &thirdRequestID)
+	require.NoError(t, err)
+	require.NotEqual(t, firstID, thirdID)
+	require.Equal(t, firstRequestID, thirdRequestID, "the request ID survives corrections")
+
+	approved, err := engine.DecideApproval(ctx, childID, thirdCode, true)
+	require.NoError(t, err)
+
+	// The first approval is void, so it cannot authorize A.
+	voidApproval := safety.Approval{
+		ID: firstID, UserID: userID, Status: "void",
+		Pickup: "123 Main St", Drop: "City Hospital Road",
+		RequestID: firstRequestID, ExpiresAt: clock.now.Add(15 * time.Minute),
+	}
+	decision := checker.Check(ctx, safety.SafetyRequest{
+		UserID: userID, Pickup: "123 Main St", Drop: "City Hospital Road",
+		Now: clock.now, RequestID: firstRequestID, Approval: &voidApproval,
+	})
+	require.Equal(t, safety.SafetyNeedsApproval, decision.Type)
+	require.Equal(t, "unknown_destination", decision.Reason)
+
+	// The new approval authorizes A.
+	decision = checker.Check(ctx, safety.SafetyRequest{
+		UserID: userID, Pickup: approved.Pickup, Drop: approved.Drop,
+		Now: clock.now, RequestID: approved.RequestID, Approval: &approved,
+	})
+	require.Equal(t, safety.SafetyAllow, decision.Type)
+
+	reply, err = engine.Handle(ctx, userID, "haan")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "book")
+
+	require.Equal(t, 1, countRows(t, pool, "SELECT count(*) FROM orders WHERE user_id = $1", userID))
+	var drop string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT drop_location FROM orders WHERE user_id = $1`, userID).Scan(&drop))
+	require.Equal(t, "City Hospital Road", drop)
+}

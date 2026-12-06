@@ -117,15 +117,22 @@ WHERE user_id = $1
   AND status NOT IN ('cancelled', 'failed')
   AND created_at >= $2;
 
--- name: CountRecentBookingAttempts :one
--- Counts booking attempts in the last N minutes (for rapid-repeat detection).
--- Cancelled and failed orders are excluded: a cancelled booking is not a
--- rapid repeat, it is a change of mind.
+-- name: RecordBookingRequest :exec
+-- Records that a request ID reached the safety check. Idempotent: a correction
+-- or a re-check of the same request does not create another row.
+INSERT INTO booking_requests (user_id, request_id, created_at)
+VALUES ($1, $2, $3)
+ON CONFLICT (user_id, request_id) DO NOTHING;
+
+-- name: CountOtherBookingRequests :one
+-- Counts distinct request IDs that reached the safety check at or after the
+-- cutoff, excluding the request currently being checked. This is the single
+-- definition used by rapid_bookings.
 SELECT count(*)::bigint AS total
-FROM orders
+FROM booking_requests
 WHERE user_id = $1
-  AND status NOT IN ('cancelled', 'failed')
-  AND created_at >= now() - ($2::text || ' minutes')::interval;
+  AND created_at >= $2
+  AND request_id <> $3;
 
 -- name: AppendAudit :one
 INSERT INTO audit_log (actor, action, entity_type, entity_id, details)

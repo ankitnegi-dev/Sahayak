@@ -66,6 +66,18 @@ func newRequestID() string {
 	return hex.EncodeToString(b[:])
 }
 
+// recordBookingRequest records that a request reached the safety check. It
+// must run inside the same transaction as the state change and with the
+// injected clock. The insert is idempotent, so corrections and re-checks of
+// the same request do not add rows.
+func recordBookingRequest(ctx context.Context, q *store.Queries, userID, requestID string, now time.Time) error {
+	return q.RecordBookingRequest(ctx, store.RecordBookingRequestParams{
+		UserID:    pgtypeUUID(userID),
+		RequestID: requestID,
+		CreatedAt: pgtype.Timestamptz{Time: now, Valid: true},
+	})
+}
+
 // Handle processes one user message and returns a reply.
 func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply, error) {
 	now := e.clock.Now()
@@ -166,11 +178,18 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			intent = llm.Intent{Action: llm.ActionUnknown, Confidence: 0}
 		}
 
-		// One active ride at a time: a new booking during active_ride or
-		// booking is refused BEFORE place resolution or clarification.
-		if (state == StateActiveRide || state == StateBooking) && intent.Action == llm.ActionBookRide {
+		// One active ride at a time: every message except cancel and help is
+		// refused BEFORE place resolution or clarification. The 3-hour
+		// active_ride timeout and the 5-minute booking timeout above already
+		// ran, so an expired conversation is not trapped here.
+		if (state == StateActiveRide || state == StateBooking) &&
+			intent.Action != llm.ActionCancel && intent.Action != llm.ActionHelp {
 			nextState = state
-			replyText = replies.RenderAlreadyBooked(lang)
+			if state == StateBooking {
+				replyText = replies.RenderBookingInProgress(lang)
+			} else {
+				replyText = replies.RenderAlreadyBooked(lang)
+			}
 			convo.State = string(nextState)
 			cc.LastPromptAt = now
 			marshaled, marshalErr := cc.Marshal()
@@ -307,6 +326,15 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 		// Handle confirm from awaiting_confirmation: this is the ONLY path
 		// that leads to booking. An explicit "haan" is required.
 		if state == StateAwaitingConfirmation && intent.Action == llm.ActionConfirm && replyText == "" {
+			// The request ID must exist before the safety check. If it was
+			// lost, generate one; never skip recording.
+			if cc.RequestID == "" {
+				cc.RequestID = newRequestID()
+			}
+			if err := recordBookingRequest(ctx, q, userID, cc.RequestID, now); err != nil {
+				return fmt.Errorf("record booking request: %w", err)
+			}
+
 			// Safety re-check at booking time.
 			// Look up the latest approval for this user.
 			var approval *Approval
@@ -499,17 +527,8 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			}
 		}
 
-		// "haan" while booking: booking in progress.
-		if intent.Action == llm.ActionConfirm && state == StateBooking {
-			nextState = state
-			replyText = replies.RenderBookingInProgress(lang)
-		}
-
-		// "haan" while already booked.
-		if intent.Action == llm.ActionConfirm && state == StateActiveRide {
-			nextState = state
-			replyText = replies.RenderAlreadyBooked(lang)
-		}
+		// "haan" while booking and active_ride is handled by the one-active-ride
+		// guard above.
 
 		// Handle timeout: if the conversation was reset due to idle timeout,
 		// a late "haan" (or any confirm with nothing pending) gets a timeout reply.
@@ -584,7 +603,8 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 			if err := e.voidOpenApprovals(ctx, q, userID); err != nil {
 				return err
 			}
-			cc.RequestID = ""
+			// Keep cc.RequestID: a correction is the same request, not a new
+			// one. Only the approval is voided.
 
 			changeText := correctionChangeText(intent)
 			nextState, replyText = e.handleBookRideIntent(StateIdle, intent, cc, lang)
@@ -871,6 +891,9 @@ func (e *Engine) evaluateBookingSafety(ctx context.Context, q *store.Queries, us
 	if cc.RequestID == "" {
 		cc.RequestID = newRequestID()
 	}
+	if err := recordBookingRequest(ctx, q, userID, cc.RequestID, now); err != nil {
+		return StateError, replies.RenderBookingFailed(lang), fmt.Errorf("record booking request: %w", err)
+	}
 
 	decision := e.safety.Check(ctx, safety.SafetyRequest{
 		UserID:       userID,
@@ -879,6 +902,7 @@ func (e *Engine) evaluateBookingSafety(ctx context.Context, q *store.Queries, us
 		IsSavedPlace: cc.DropPlaceID != "",
 		FarePaise:    cc.FarePaise,
 		Now:          now,
+		RequestID:    cc.RequestID,
 	})
 
 	switch decision.Type {

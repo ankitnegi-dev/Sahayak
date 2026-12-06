@@ -46,6 +46,30 @@ func (q *Queries) AppendAudit(ctx context.Context, arg AppendAuditParams) (Audit
 	return i, err
 }
 
+const countOtherBookingRequests = `-- name: CountOtherBookingRequests :one
+SELECT count(*)::bigint AS total
+FROM booking_requests
+WHERE user_id = $1
+  AND created_at >= $2
+  AND request_id <> $3
+`
+
+type CountOtherBookingRequestsParams struct {
+	UserID    pgtype.UUID        `db:"user_id" json:"user_id"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	RequestID string             `db:"request_id" json:"request_id"`
+}
+
+// Counts distinct request IDs that reached the safety check at or after the
+// cutoff, excluding the request currently being checked. This is the single
+// definition used by rapid_bookings.
+func (q *Queries) CountOtherBookingRequests(ctx context.Context, arg CountOtherBookingRequestsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countOtherBookingRequests, arg.UserID, arg.CreatedAt, arg.RequestID)
+	var total int64
+	err := row.Scan(&total)
+	return total, err
+}
+
 const countProcessedMessages = `-- name: CountProcessedMessages :one
 SELECT count(*)::bigint FROM processed_messages
 `
@@ -55,29 +79,6 @@ func (q *Queries) CountProcessedMessages(ctx context.Context) (int64, error) {
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
-}
-
-const countRecentBookingAttempts = `-- name: CountRecentBookingAttempts :one
-SELECT count(*)::bigint AS total
-FROM orders
-WHERE user_id = $1
-  AND status NOT IN ('cancelled', 'failed')
-  AND created_at >= now() - ($2::text || ' minutes')::interval
-`
-
-type CountRecentBookingAttemptsParams struct {
-	UserID  pgtype.UUID `db:"user_id" json:"user_id"`
-	Column2 string      `db:"column_2" json:"column_2"`
-}
-
-// Counts booking attempts in the last N minutes (for rapid-repeat detection).
-// Cancelled and failed orders are excluded: a cancelled booking is not a
-// rapid repeat, it is a change of mind.
-func (q *Queries) CountRecentBookingAttempts(ctx context.Context, arg CountRecentBookingAttemptsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countRecentBookingAttempts, arg.UserID, arg.Column2)
-	var total int64
-	err := row.Scan(&total)
-	return total, err
 }
 
 const countTodayBookings = `-- name: CountTodayBookings :one
@@ -738,6 +739,25 @@ func (q *Queries) MarkMessageSeen(ctx context.Context, waMessageID string) (int6
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const recordBookingRequest = `-- name: RecordBookingRequest :exec
+INSERT INTO booking_requests (user_id, request_id, created_at)
+VALUES ($1, $2, $3)
+ON CONFLICT (user_id, request_id) DO NOTHING
+`
+
+type RecordBookingRequestParams struct {
+	UserID    pgtype.UUID        `db:"user_id" json:"user_id"`
+	RequestID string             `db:"request_id" json:"request_id"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+}
+
+// Records that a request ID reached the safety check. Idempotent: a correction
+// or a re-check of the same request does not create another row.
+func (q *Queries) RecordBookingRequest(ctx context.Context, arg RecordBookingRequestParams) error {
+	_, err := q.db.Exec(ctx, recordBookingRequest, arg.UserID, arg.RequestID, arg.CreatedAt)
+	return err
 }
 
 const setKillSwitch = `-- name: SetKillSwitch :execrows

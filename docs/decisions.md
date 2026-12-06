@@ -904,3 +904,57 @@ awaiting_confirmation with an unsaved drop and no valid approval.
    fmt.Print/Printf/Println/print/println in internal and cmd, except the
    explicit user-facing output helpers in cmd/chat and the asrbench report
    line, which carry a narrow nolint with a reason.
+
+## ADR-046: Rapid repeats count requests; daily limits count rides
+
+**Status:** Accepted
+
+**Context:** A field transcript showed a parent request, an approval, and
+then a bare place correction. The correction was treated as a new request
+and the parent received a second approval with reason `rapid_bookings`
+(code `73b7d5`). Rapid detection counted orders, so a request waiting for
+approval was invisible, and clearing the request ID on every correction
+made one request look like several. Unrecognised messages in `active_ride`
+also fell through to "did not understand" instead of saying the ride was
+already booked.
+
+**Decision:**
+
+1. In `active_ride` and `booking`, every message except `cancel` and `help`
+   is refused before place resolution. `active_ride` replies "Aapki ride
+   already book hai." / "Your ride is already booked."; `booking` replies
+   "Booking chal rahi hai, ruko." / "Booking in progress, please wait."
+   State is unchanged and nothing is created. The 3-hour active-ride timeout
+   and the 5-minute booking timeout still run first.
+
+2. `rapid_bookings` counts distinct request IDs that reached the safety
+   check in the last 10 minutes, excluding the current request. The
+   comparison is `recentRequests >= 2`, so the 3rd distinct request needs
+   approval. The engine records the request with `RecordBookingRequest` in
+   the same transaction as the conversation state change, using the injected
+   clock, before `SafetyChecker.Check`. The Checker stays read-only. An
+   empty request ID is generated, never skipped.
+
+3. `too_many_bookings` stays ride-based: non-cancelled, non-failed orders
+   created since the start of the IST day. The comparison is
+   `todayBookings >= 6`, so the 7th ride of the day needs approval. Denied or
+   abandoned requests do not lock a parent out.
+
+4. Corrections keep `cc.RequestID`, so a correction is the same request.
+   The correction still voids every open approval for the parent, including
+   an approved one. A corrected request can only be booked with the new
+   approval for the final destination; the first approval for a destination
+   is `void` and its snapshot no longer matches.
+
+5. `booking_requests` exists only for rapid detection: one row per
+   `(user_id, request_id)` with the check time. `sahayak_app` gets SELECT and
+   INSERT only. Retention: rows are useful only for the 10-minute window; a
+   later maintenance job may delete rows older than 24 hours. No automatic
+   retention is added in this fix.
+
+6. This ADR supersedes only the sentence in ADR-045 that says a correction
+   clears the request ID. ADR-045's correction and safety behaviour stands.
+
+**Consequences:** A correction no longer triggers a false rapid repeat. The
+3rd distinct request and the 7th ride thresholds are unchanged. A parent
+with a pending or denied request is not counted as having taken a ride.

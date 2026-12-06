@@ -105,11 +105,10 @@ func (c *Checker) Check(ctx context.Context, req SafetyRequest) SafetyDecision {
 		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
 
-	// Load recent booking attempts (last 10 minutes).
-	recentAttempts, err := c.store.Queries().CountRecentBookingAttempts(ctx, store.CountRecentBookingAttemptsParams{
-		UserID:  store.PgtypeUUID(req.UserID),
-		Column2: "10",
-	})
+	// Load recent distinct requests (last 10 minutes). The engine records the
+	// current request before this check, so exclude it: a re-check or a
+	// correction of the same request does not count against itself.
+	recentRequests, err := c.countOtherBookingRequests(ctx, req.UserID, req.RequestID, now.Add(-c.config.RapidBookingWindow))
 	if err != nil {
 		return SafetyDecision{Type: SafetyDeny, Reason: "safety_check_failed"}
 	}
@@ -174,14 +173,27 @@ func (c *Checker) Check(ctx context.Context, req SafetyRequest) SafetyDecision {
 		}
 	}
 
-	// g) Rapid repeats.
-	if recentAttempts >= int64(c.config.RapidBookingThreshold) {
+	// g) Rapid repeats. Count only the other distinct requests that reached
+	// the safety check in the window; the third request needs approval.
+	if recentRequests >= int64(c.config.RapidBookingThreshold) {
 		if !approvalValid("rapid_bookings") {
 			return SafetyDecision{Type: SafetyNeedsApproval, Reason: "rapid_bookings"}
 		}
 	}
 
 	return SafetyDecision{Type: SafetyAllow}
+}
+
+// countOtherBookingRequests counts distinct request IDs that reached the
+// safety check at or after since, excluding the request currently being
+// checked. This is the single request-count definition used by
+// rapid_bookings. The Checker never writes; the engine records requests.
+func (c *Checker) countOtherBookingRequests(ctx context.Context, userID, requestID string, since time.Time) (int64, error) {
+	return c.store.Queries().CountOtherBookingRequests(ctx, store.CountOtherBookingRequestsParams{
+		UserID:    store.PgtypeUUID(userID),
+		CreatedAt: pgtype.Timestamptz{Time: since, Valid: true},
+		RequestID: requestID,
+	})
 }
 
 func (c *Checker) loadLimits(ctx context.Context, userID string) (store.Limit, error) {

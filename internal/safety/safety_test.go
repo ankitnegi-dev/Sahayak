@@ -29,7 +29,7 @@ func testPool(t *testing.T) *pgxpool.Pool {
 func cleanDB(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
-	for _, table := range []string{"orders", "approvals", "processed_messages", "conversations", "limits", "saved_places", "family_links", "users"} {
+	for _, table := range []string{"booking_requests", "orders", "approvals", "processed_messages", "conversations", "limits", "saved_places", "family_links", "users"} {
 		_, err := pool.Exec(ctx, "TRUNCATE TABLE "+table+" CASCADE")
 		require.NoError(t, err)
 	}
@@ -323,18 +323,24 @@ func TestSafety_TooManyBookings(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
 
-	// Create 6 bookings today (MaxDailyBookings = 6).
-	for i := 0; i < 6; i++ {
-		pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key) VALUES ($1, 'ride', 'completed', 1000, $2)", userID, "key-"+string(rune('a'+i)))
-	}
-
+	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
 	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
-	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
-	// 6th booking already exists, 7th should need approval.
+	// 5 rides today: the 6th ride is still allowed.
+	for i := 0; i < 5; i++ {
+		pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key, created_at) VALUES ($1, 'ride', 'completed', 1000, $2, $3)", userID, "key-"+string(rune('a'+i)), now.Add(-time.Hour))
+	}
 	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 1000,
-		Now: now,
+		Now: now, RequestID: "req-6",
+	})
+	require.Equal(t, SafetyAllow, decision.Type)
+
+	// 6 rides today: the 7th ride needs approval (>= 6).
+	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key, created_at) VALUES ($1, 'ride', 'completed', 1000, 'key-f', $2)", userID, now.Add(-time.Hour))
+	decision = checker.Check(ctx, SafetyRequest{
+		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 1000,
+		Now: now, RequestID: "req-7",
 	})
 	require.Equal(t, SafetyNeedsApproval, decision.Type)
 	require.Equal(t, "too_many_bookings", decision.Reason)
@@ -350,17 +356,22 @@ func TestSafety_RapidBookings(t *testing.T) {
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'mandir', 'Temple Rd')", userID)
 	pool.Exec(ctx, "INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', 'Home')", userID)
 
-	// Create 2 recent booking attempts within 10 minutes.
-	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key, created_at) VALUES ($1, 'ride', 'completed', 1000, 'r1', now() - interval '5 minutes')", userID)
-	pool.Exec(ctx, "INSERT INTO orders (user_id, type, status, amount_paise, idempotency_key, created_at) VALUES ($1, 'ride', 'completed', 1000, 'r2', now() - interval '2 minutes')", userID)
-
+	now := time.Date(2026, 1, 15, 10, 0, 0, 0, time.FixedZone("IST", 5*3600+1800))
 	checker := NewChecker(store.NewStore(pool), RealClock{}, DefaultConfig())
 
-	now := time.Now()
-	// 3rd attempt within 10 min -> needs approval.
+	// One prior request in the window: the 2nd request is allowed.
+	pool.Exec(ctx, "INSERT INTO booking_requests (user_id, request_id, created_at) VALUES ($1, 'r1', $2)", userID, now.Add(-5*time.Minute))
 	decision := checker.Check(ctx, SafetyRequest{
 		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 1000,
-		Now: now,
+		Now: now, RequestID: "r2",
+	})
+	require.Equal(t, SafetyAllow, decision.Type)
+
+	// Two prior requests in the window: the 3rd request needs approval (>= 2).
+	pool.Exec(ctx, "INSERT INTO booking_requests (user_id, request_id, created_at) VALUES ($1, 'r2', $2)", userID, now.Add(-2*time.Minute))
+	decision = checker.Check(ctx, SafetyRequest{
+		UserID: userID, Pickup: "ghar", Drop: "mandir", FarePaise: 1000,
+		Now: now, RequestID: "r3",
 	})
 	require.Equal(t, SafetyNeedsApproval, decision.Type)
 	require.Equal(t, "rapid_bookings", decision.Reason)
