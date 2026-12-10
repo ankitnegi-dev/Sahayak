@@ -2135,6 +2135,50 @@ func TestEngine_CorrectionsDoNotCountAsNewRequests(t *testing.T) {
 	require.Equal(t, 0, countRows(t, pool, "SELECT count(*) FROM approvals WHERE user_id = $1", userID))
 }
 
+func TestEngine_SecondRequestDoesNotCountItsOwnRow(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+	userID := testUser(t, pool, "+919812345696", map[string]string{
+		"ghar":   "123 Main St",
+		"mandir": "Temple Rd",
+		"school": "School Rd",
+	})
+	_ = testChild(t, pool, "+919812345697", userID)
+	setPermissiveLimits(t, pool, userID)
+
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	engine := testSafetyEngine(t, pool, clock)
+
+	// Request A is checked and cancelled. Its committed row stays in the
+	// 10-minute window.
+	reply, err := engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "Pickup")
+	reply, err = engine.Handle(ctx, userID, "nahi")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "cancel")
+	require.Equal(t, 1, countRows(t, pool, "SELECT count(*) FROM booking_requests WHERE user_id = $1", userID))
+
+	// Request B is the second distinct request. It is checked, then checked
+	// again for a correction. Its own first-check row is committed by then.
+	reply, err = engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "Pickup")
+	require.Equal(t, 2, countRows(t, pool, "SELECT count(*) FROM booking_requests WHERE user_id = $1", userID))
+
+	// The re-check must exclude B's own earlier row. Without the exclusion,
+	// the count is A + B = 2 and the correction incorrectly needs a
+	// rapid_bookings approval.
+	reply, err = engine.Handle(ctx, userID, "school")
+	require.NoError(t, err)
+	require.Contains(t, reply.Text, "Pickup", "a correction must not count its own earlier check")
+	require.NotContains(t, reply.Text, "family")
+	require.Equal(t, "awaiting_confirmation", conversationState(t, pool, userID))
+	require.Equal(t, 0, countRows(t, pool, "SELECT count(*) FROM approvals WHERE user_id = $1", userID))
+	require.Equal(t, 2, countRows(t, pool, "SELECT count(*) FROM booking_requests WHERE user_id = $1", userID))
+}
+
 func TestEngine_ConfirmWithMissingRequestIDStillRecords(t *testing.T) {
 	pool := testPool(t)
 	cleanDB(t, pool)
