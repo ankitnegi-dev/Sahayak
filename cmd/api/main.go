@@ -15,10 +15,9 @@ import (
 
 	"github.com/ankitnegi-dev/Sahayak/internal/config"
 	"github.com/ankitnegi-dev/Sahayak/internal/httpapi"
-	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/logger"
+	"github.com/ankitnegi-dev/Sahayak/internal/outbox"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
-	"github.com/ankitnegi-dev/Sahayak/internal/whatsapp"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -50,44 +49,30 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// The webhook is mounted only when credentials are present. In local
-	// development without Meta credentials the process still starts, so the
-	// health endpoints and the test suite work, but the webhook route is
-	// absent rather than returning 503 on every delivery.
+	// The webhook is mounted only when its credentials and its durable inbox
+	// are present. A half-configured webhook returns 503 on every delivery,
+	// which makes Meta retry forever, so the route is absent instead.
 	var webhookDeps *httpapi.WebhookDeps
 	if cfg.Secrets.WhatsAppAppSecret != "" && cfg.Secrets.WhatsAppVerifyToken != "" {
-		// Prefer Postgres-backed dedup when a database is configured. The
-		// unique constraint on processed_messages.wa_message_id makes the
-		// guarantee hold across restarts and across replicas, which the
-		// in-memory version cannot.
-		var deduper whatsapp.Deduper
-		if cfg.DB.URL != "" {
-			pool, err := pgxpool.New(ctx, cfg.DB.URL)
-			if err != nil {
-				log.Error("webhook: cannot connect to database", "error", err)
-				return fmt.Errorf("connect database: %w", err)
-			}
-			// Verify connectivity before serving traffic.
-			if err := pool.Ping(ctx); err != nil {
-				pool.Close()
-				log.Error("webhook: database ping failed", "error", err)
-				return fmt.Errorf("ping database: %w", err)
-			}
-			deduper = store.NewPostgresDeduper(pool)
-			log.Info("webhook dedup: postgres-backed")
-		} else {
-			deduper = whatsapp.NewMemoryDeduper()
-			log.Warn("webhook dedup: in-memory (development only, resets on restart)")
+		pool, err := pgxpool.New(ctx, cfg.DB.URL)
+		if err != nil {
+			log.Error("webhook: cannot connect to database", "error", err)
+			return fmt.Errorf("connect database: %w", err)
+		}
+		defer pool.Close()
+
+		if err := pool.Ping(ctx); err != nil {
+			log.Error("webhook: database ping failed", "error", err)
+			return fmt.Errorf("ping database: %w", err)
 		}
 
 		webhookDeps = &httpapi.WebhookDeps{
 			Log:         log,
 			VerifyToken: cfg.Secrets.WhatsAppVerifyToken,
 			AppSecret:   cfg.Secrets.WhatsAppAppSecret,
-			Deduper:     deduper,
-			Publisher:   &jobs.LoggingPublisher{Log: log},
+			Inbox:       outbox.NewInbox(store.NewStore(pool)),
 		}
-		log.Info("webhook mounted")
+		log.Info("webhook mounted", "inbox", "postgres transactional outbox")
 	} else {
 		log.Warn("webhook not mounted: WHATSAPP_APP_SECRET and WHATSAPP_VERIFY_TOKEN are required")
 	}

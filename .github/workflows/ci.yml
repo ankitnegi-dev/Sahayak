@@ -38,7 +38,7 @@ jobs:
         run: go vet ./...
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v8
         with:
           version: latest
 
@@ -76,6 +76,17 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      # The queue tests use database 15. The helper refuses any other
+      # database number, so CI cannot accidentally flush a real queue.
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
 
@@ -107,8 +118,9 @@ jobs:
       - name: Integration tests
         env:
           TEST_DATABASE_URL: postgres://parentbot:parentbot@localhost:5432/parentbot_test?sslmode=disable
+          TEST_REDIS_URL: redis://localhost:6379/15
           CI: "true"
-        run: go test -tags integration -race -p 1 -timeout 600s ./internal/...
+        run: go test -count=1 -tags integration -race -p 1 -timeout 600s ./...
 
   govulncheck:
     name: Vulnerability scan

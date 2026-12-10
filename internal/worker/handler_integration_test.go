@@ -1,0 +1,336 @@
+//go:build integration
+
+package worker_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
+	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
+	"github.com/ankitnegi-dev/Sahayak/internal/llm"
+	"github.com/ankitnegi-dev/Sahayak/internal/store"
+	"github.com/ankitnegi-dev/Sahayak/internal/testutil"
+	"github.com/ankitnegi-dev/Sahayak/internal/worker"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+)
+
+type fakeResolver map[string]string
+
+func (r fakeResolver) ResolveUser(_ context.Context, phone string) (string, string, error) {
+	id, ok := r[phone]
+	if !ok {
+		return "", "", errors.New("unknown sender")
+	}
+	return id, "parent", nil
+}
+
+type fakeSender struct {
+	mu       sync.Mutex
+	messages []struct{ To, Text string }
+	err      error
+}
+
+func (s *fakeSender) SendText(_ context.Context, to, text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	s.messages = append(s.messages, struct{ To, Text string }{To: to, Text: text})
+	return nil
+}
+
+func (s *fakeSender) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.messages)
+}
+
+func (s *fakeSender) setError(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = err
+}
+
+type fakeProcessor struct {
+	mu    sync.Mutex
+	calls int
+	fn    func(context.Context, string, string) (conversation.Reply, error)
+}
+
+func (p *fakeProcessor) Handle(ctx context.Context, userID, text string) (conversation.Reply, error) {
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	return p.fn(ctx, userID, text)
+}
+
+func (p *fakeProcessor) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func textTask(messageID, text string) jobs.Task {
+	return jobs.Task{
+		Type:       jobs.TaskHandleInboundMessage,
+		MessageID:  messageID,
+		From:       "919812345678",
+		Kind:       "text",
+		Text:       text,
+		ReceivedAt: time.Now().UTC(),
+	}
+}
+
+func newHandler(t *testing.T, pool *pgxpool.Pool, processor worker.Processor, sender worker.Sender) *worker.Handler {
+	t.Helper()
+	return worker.NewHandler(worker.Options{
+		Store:     store.NewStore(pool),
+		Processor: processor,
+		Resolver:  fakeResolver{"919812345678": userIDFromDB(t, pool)},
+		Sender:    sender,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+}
+
+func userIDFromDB(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var id string
+	err := pool.QueryRow(context.Background(),
+		`INSERT INTO users (phone, role, language) VALUES ('+919812345678', 'parent', 'hi')
+		 ON CONFLICT (phone) DO UPDATE SET phone = EXCLUDED.phone
+		 RETURNING id::text`).
+		Scan(&id)
+	require.NoError(t, err)
+	return id
+}
+
+func workerJobState(t *testing.T, pool *pgxpool.Pool, key string) string {
+	t.Helper()
+	var state string
+	err := pool.QueryRow(context.Background(),
+		"SELECT state FROM worker_jobs WHERE job_key = $1", key).Scan(&state)
+	require.NoError(t, err)
+	return state
+}
+
+func count(t *testing.T, pool *pgxpool.Pool, query string, args ...any) int {
+	t.Helper()
+	var n int
+	require.NoError(t, pool.QueryRow(context.Background(), query, args...).Scan(&n))
+	return n
+}
+
+func TestWorker_TransientFailureRetriesThenSuccess(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+
+	var calls int32
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return conversation.Reply{}, errors.New("database briefly unavailable")
+		}
+		return conversation.Reply{Text: "booked"}, nil
+	}}
+	sender := &fakeSender{}
+	h := newHandler(t, pool, processor, sender)
+	task := textTask("wamid.TRANSIENT1", "haan")
+
+	err := h.Process(context.Background(), task)
+	require.Error(t, err, "a transient failure must be returned so asynq retries")
+	require.Equal(t, 0, sender.count())
+	require.Equal(t, "retry", workerJobState(t, pool, jobs.MessageJobKey(task.MessageID)))
+
+	err = h.Process(context.Background(), task)
+	require.NoError(t, err)
+	require.Equal(t, 1, sender.count())
+	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey(task.MessageID)))
+	require.Equal(t, int32(2), atomic.LoadInt32(&calls))
+}
+
+func TestWorker_PermanentFailureDeadLettersOnce(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{}, jobs.Permanent(errors.New("unknown sender"))
+	}}
+	sender := &fakeSender{}
+	h := newHandler(t, pool, processor, sender)
+	task := textTask("wamid.PERMANENT1", "haan")
+
+	require.NoError(t, h.Process(context.Background(), task))
+	require.Equal(t, "failed", workerJobState(t, pool, jobs.MessageJobKey(task.MessageID)))
+	require.Equal(t, 1, count(t, pool,
+		"SELECT count(*) FROM audit_log WHERE action = 'job_dead_letter' AND entity_id = $1",
+		jobs.MessageJobKey(task.MessageID)))
+	require.Equal(t, 1, count(t, pool,
+		"SELECT count(*) FROM message_outbox WHERE dedup_key = $1", jobs.ApologyJobKey(task.MessageID)))
+
+	// A retry of the same job must not send a second apology or add a second
+	// audit row. The apology itself lives in the outbox and is delivered once.
+	require.NoError(t, h.Process(context.Background(), task))
+	require.Equal(t, 1, count(t, pool,
+		"SELECT count(*) FROM audit_log WHERE action = 'job_dead_letter' AND entity_id = $1",
+		jobs.MessageJobKey(task.MessageID)))
+	require.Equal(t, 1, count(t, pool,
+		"SELECT count(*) FROM message_outbox WHERE dedup_key = $1", jobs.ApologyJobKey(task.MessageID)))
+}
+
+func TestWorker_SameJobTwiceProcessesOnce(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "hello"}, nil
+	}}
+	sender := &fakeSender{}
+	h := newHandler(t, pool, processor, sender)
+	task := textTask("wamid.DUPE1", "hello")
+
+	require.NoError(t, h.Process(context.Background(), task))
+	require.NoError(t, h.Process(context.Background(), task))
+
+	require.Equal(t, 1, processor.callCount(), "the second delivery must be skipped by the job guard")
+	require.Equal(t, 1, sender.count())
+}
+
+func TestWorker_ConcurrentSameJobSendsOneReply(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		once.Do(func() { close(started) })
+		<-release
+		return conversation.Reply{Text: "hello"}, nil
+	}}
+	sender := &fakeSender{}
+	h1 := newHandler(t, pool, processor, sender)
+	h2 := newHandler(t, pool, processor, sender)
+	task := textTask("wamid.CONCURRENT1", "hello")
+
+	errs := make(chan error, 2)
+	go func() { errs <- h1.Process(context.Background(), task) }()
+	<-started
+	go func() { errs <- h2.Process(context.Background(), task) }()
+
+	// Give the second worker time to see the running guard and skip.
+	time.Sleep(80 * time.Millisecond)
+	close(release)
+
+	require.NoError(t, <-errs)
+	require.NoError(t, <-errs)
+	require.Equal(t, 1, processor.callCount(), "only one worker may run the job")
+	require.Equal(t, 1, sender.count(), "only one reply may be sent")
+}
+
+func TestWorker_SameJobTwiceCreatesAtMostOneOrder(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := testutil.CreateUser(t, pool, "+919812345678", "parent")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', '123 Main St'), ($1, 'mandir', 'Temple Rd')",
+		userID)
+	require.NoError(t, err)
+
+	st := store.NewStore(pool)
+	engine := conversation.NewEngine(st, llm.FakeExtractor{}, &conversation.FakeBooker{},
+		&conversation.PermissiveSafety{}, &conversation.FakeNotifier{}, nil)
+
+	// Reach the confirmation state, then process the same confirmation job
+	// twice. The worker guard must skip the second one.
+	_, err = engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	require.NoError(t, err)
+
+	sender := &fakeSender{}
+	h := worker.NewHandler(worker.Options{
+		Store:     st,
+		Processor: engine,
+		Resolver:  fakeResolver{"919812345678": userID},
+		Sender:    sender,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+	task := textTask("wamid.ORDER1", "haan")
+
+	require.NoError(t, h.Process(ctx, task))
+	require.NoError(t, h.Process(ctx, task))
+
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM orders WHERE user_id = $1", userID))
+	require.Equal(t, 1, sender.count())
+}
+
+func TestWorker_ApologyIsSentOnceAcrossDuplicateDeliveries(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{}, jobs.Permanent(errors.New("bad job"))
+	}}
+	sender := &fakeSender{}
+	h := newHandler(t, pool, processor, sender)
+	task := textTask("wamid.APOLOGY1", "haan")
+
+	require.NoError(t, h.Process(ctx, task))
+
+	var raw []byte
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT payload FROM message_outbox WHERE dedup_key = $1",
+		jobs.ApologyJobKey(task.MessageID)).Scan(&raw))
+	var apology jobs.Task
+	require.NoError(t, json.Unmarshal(raw, &apology))
+	require.Equal(t, jobs.TaskSendApology, apology.Type)
+	require.Equal(t, task.From, apology.From)
+	require.NotEmpty(t, apology.Text)
+
+	require.NoError(t, h.ProcessApology(ctx, apology))
+	require.NoError(t, h.ProcessApology(ctx, apology))
+	require.Equal(t, 1, sender.count(), "a duplicate apology delivery must not send twice")
+}
+
+func TestWorker_DeadLetterAuditDoesNotContainMessageText(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	const secretText = "my secret destination is the temple"
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{}, jobs.Permanent(errors.New("bad job"))
+	}}
+	h := newHandler(t, pool, processor, &fakeSender{})
+	task := textTask("wamid.NOTEXT1", secretText)
+
+	require.NoError(t, h.Process(ctx, task))
+
+	var details []byte
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT details FROM audit_log WHERE action = 'job_dead_letter' AND entity_id = $1",
+		jobs.MessageJobKey(task.MessageID)).Scan(&details))
+	require.NotContains(t, string(details), secretText)
+
+	var apology []byte
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT payload FROM message_outbox WHERE dedup_key = $1",
+		jobs.ApologyJobKey(task.MessageID)).Scan(&apology))
+	require.NotContains(t, string(apology), secretText)
+}

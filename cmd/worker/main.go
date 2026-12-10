@@ -2,8 +2,9 @@
 // conversation state machine, creating bookings and polling ride status.
 //
 // It is a separate process from the API so that a slow ASR call or a wedged
-// provider cannot block webhook acknowledgements. Both binaries read the same
-// configuration and connect to the same Postgres and Redis.
+// provider cannot block webhook acknowledgements. The API only writes the
+// transactional inbox and outbox; this process runs the outbox relay beside
+// the asynq server.
 package main
 
 import (
@@ -12,11 +13,19 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
-	"time"
 
+	"github.com/ankitnegi-dev/Sahayak/internal/app"
 	"github.com/ankitnegi-dev/Sahayak/internal/config"
+	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
+	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/logger"
+	"github.com/ankitnegi-dev/Sahayak/internal/outbox"
+	"github.com/ankitnegi-dev/Sahayak/internal/store"
+	"github.com/ankitnegi-dev/Sahayak/internal/worker"
+	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -43,22 +52,110 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Phase 5: the conversation engine handler is ready. It is not wired to
-	// a queue yet (Redis/asynq lands in Phase 9). Until then, block until
-	// shutdown so the process can still be started, health-checked and
-	// deployed end to end.
-	log.Info("worker ready", "handlers", "conversation.TextHandler (not yet queued)")
+	pool, err := pgxpool.New(ctx, cfg.DB.URL)
+	if err != nil {
+		return fmt.Errorf("connect database: %w", err)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		return fmt.Errorf("ping database: %w", err)
+	}
+
+	redisOpt := asynq.RedisClientOpt{
+		Addr:     cfg.Redis.Addr,
+		Password: cfg.Redis.Password,
+		DB:       cfg.Redis.DB,
+	}
+
+	client := asynq.NewClient(redisOpt)
+	defer func() {
+		if err := client.Close(); err != nil {
+			log.Error("close asynq client", "error", err)
+		}
+	}()
+
+	st := store.NewStore(pool)
+	publisher := jobs.NewAsynqPublisher(client, worker.DefaultMaxRetry)
+	relay := outbox.NewRelay(st, publisher, log)
+
+	engine := app.NewEngine(app.EngineDeps{
+		Config:   cfg,
+		Store:    st,
+		Notifier: &conversation.FakeNotifier{},
+	})
+
+	handler := worker.NewHandler(worker.Options{
+		Store:     st,
+		Processor: engine,
+		Resolver:  app.NewPhoneResolver(st),
+		Sender:    logSender{log: log},
+		Log:       log,
+	})
+
+	srv := worker.NewServer(worker.ServerOptions{
+		Redis:   redisOpt,
+		Handler: handler,
+		Log:     log,
+	})
+
+	relayCtx, cancelRelay := context.WithCancel(ctx)
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		if err := relay.Run(relayCtx); err != nil {
+			log.Error("outbox relay stopped", "error", err)
+		}
+	}()
+
+	srv.Start()
+	log.Info("worker ready",
+		"handlers", []string{string(jobs.TaskHandleInboundMessage), string(jobs.TaskSendApology)},
+		"queue", "default",
+	)
 
 	<-ctx.Done()
 	log.Info("shutdown signal received, draining")
 
-	// Draining bound, mirroring the API's graceful shutdown.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	cancelRelay()
+	<-relayDone
 
-	<-shutdownCtx.Done()
+	// Shutdown waits for an in-flight conversation to finish. Killing it
+	// halfway through a booking would leave the order and the reply
+	// inconsistent.
+	srv.Shutdown()
+	if err := srv.Wait(); err != nil {
+		return fmt.Errorf("worker server: %w", err)
+	}
+
 	log.Info("worker stopped cleanly")
 	return nil
+}
+
+// logSender is the Phase 7a step 1 placeholder. Step 2 replaces it with the
+// WhatsApp Cloud API sender. Until then it records that a reply was produced
+// without logging the text or the full phone number.
+type logSender struct {
+	log *slog.Logger
+}
+
+func (s logSender) SendText(_ context.Context, to string, text string) error {
+	s.log.Warn("worker: reply not sent, WhatsApp sender not configured",
+		"to", maskPhone(to),
+		"chars", len(text),
+	)
+	return nil
+}
+
+func maskPhone(phone string) string {
+	if phone == "" {
+		return ""
+	}
+	runes := []rune(phone)
+	if len(runes) < 4 {
+		return "****"
+	}
+	return string(runes[:2]) + strings.Repeat("*", len(runes)-4) + string(runes[len(runes)-2:])
 }
 
 var version = "dev"

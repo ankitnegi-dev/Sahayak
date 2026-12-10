@@ -114,7 +114,7 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, body any,
 	if err != nil {
 		return fmt.Errorf("whatsapp: %s %s: %w", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// Cap the response so a misbehaving endpoint cannot exhaust memory.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -246,7 +246,7 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaURL string) ([]byte, er
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp: download media: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{StatusCode: resp.StatusCode, Message: resp.Status}

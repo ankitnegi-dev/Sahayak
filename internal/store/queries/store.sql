@@ -219,3 +219,73 @@ INSERT INTO conversations (user_id, state, context)
 VALUES ($1, 'idle', '{}')
 ON CONFLICT (user_id) DO NOTHING
 RETURNING user_id, state, context, updated_at;
+
+-- name: InsertOutboxTask :execrows
+INSERT INTO message_outbox (dedup_key, task_type, payload)
+VALUES ($1, $2, $3)
+ON CONFLICT (dedup_key) DO NOTHING;
+
+-- name: ClaimOutboxBatch :many
+WITH due AS (
+    SELECT message_outbox.id
+    FROM message_outbox
+    WHERE message_outbox.status IN ('pending', 'sending')
+      AND message_outbox.available_at <= $1
+    ORDER BY message_outbox.id
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE message_outbox AS m
+SET status = 'sending',
+    attempts = m.attempts + 1,
+    available_at = $3
+FROM due
+WHERE m.id = due.id
+RETURNING m.id, m.dedup_key, m.task_type, m.payload, m.attempts;
+
+-- name: MarkOutboxSent :execrows
+UPDATE message_outbox
+SET status = 'sent', sent_at = $2, last_error = NULL
+WHERE id = $1 AND status = 'sending';
+
+-- name: MarkOutboxRetry :execrows
+UPDATE message_outbox
+SET status = 'pending', available_at = $2, last_error = $3
+WHERE id = $1 AND status = 'sending';
+
+-- name: MarkOutboxDead :execrows
+UPDATE message_outbox
+SET status = 'dead', last_error = $2
+WHERE id = $1 AND status = 'sending';
+
+-- name: ClaimWorkerJob :one
+INSERT INTO worker_jobs (job_key, state, started_at, attempts)
+VALUES ($1, 'running', $2, 1)
+ON CONFLICT (job_key) DO UPDATE
+SET state = 'running',
+    started_at = $2,
+    attempts = worker_jobs.attempts + 1,
+    updated_at = $2
+WHERE worker_jobs.state = 'retry'
+   OR (worker_jobs.state = 'running' AND worker_jobs.started_at < $3)
+RETURNING job_key, state, attempts;
+
+-- name: GetWorkerJob :one
+SELECT job_key, state, attempts, started_at, finished_at, last_error, updated_at
+FROM worker_jobs
+WHERE job_key = $1;
+
+-- name: CompleteWorkerJob :execrows
+UPDATE worker_jobs
+SET state = 'done', finished_at = $2, updated_at = $2, last_error = NULL
+WHERE job_key = $1 AND state = 'running';
+
+-- name: RetryWorkerJob :execrows
+UPDATE worker_jobs
+SET state = 'retry', last_error = $2, updated_at = $3
+WHERE job_key = $1 AND state = 'running';
+
+-- name: FailWorkerJob :execrows
+UPDATE worker_jobs
+SET state = 'failed', finished_at = $2, updated_at = $2, last_error = $3
+WHERE job_key = $1 AND state IN ('running', 'retry');

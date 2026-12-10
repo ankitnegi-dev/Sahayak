@@ -1,0 +1,367 @@
+// Package worker turns queued WhatsApp messages into conversation replies.
+//
+// The worker is idempotent at the database level. asynq may deliver a job more
+// than once, but a worker_jobs row keyed by the WhatsApp message ID ensures
+// only one delivery can hold the live claim. A duplicate delivery sees the
+// claim or the finished state and returns without sending a second reply.
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
+	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
+	"github.com/ankitnegi-dev/Sahayak/internal/store"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// DefaultJobLease is how long a running job may hold its guard before another
+// worker may take it over. It must be longer than the slowest legitimate
+// conversation turn (an ASR call plus an LLM call) and shorter than a parent's
+// patience.
+const DefaultJobLease = 2 * time.Minute
+
+// apologyText is the one message a parent receives after a permanent failure.
+// It is deliberately generic: it never contains the original message, a place
+// name, or any other private content.
+const apologyText = "Sorry, kuch technical dikkat aa gayi. Thodi der baad phir message karein."
+
+// Processor is the conversation engine surface the handler needs.
+type Processor interface {
+	Handle(ctx context.Context, userID string, text string) (conversation.Reply, error)
+}
+
+// Resolver maps a verified WhatsApp sender number to a user.
+//
+// Step 3 replaces the initial implementation with a real family lookup. The
+// handler only depends on this interface so the routing policy stays out of
+// the queue-processing code.
+type Resolver interface {
+	ResolveUser(ctx context.Context, phone string) (userID string, role string, err error)
+}
+
+// Sender posts a text reply to the parent.
+//
+// Step 2 replaces the temporary logging sender with the WhatsApp Cloud API.
+type Sender interface {
+	SendText(ctx context.Context, to string, text string) error
+}
+
+// Options configures a Handler.
+type Options struct {
+	Store     *store.Store
+	Processor Processor
+	Resolver  Resolver
+	Sender    Sender
+	Log       *slog.Logger
+
+	// JobLease bounds how long a running claim is trusted. Zero uses
+	// DefaultJobLease.
+	JobLease time.Duration
+
+	// Now is injectable for tests. Nil uses time.Now.
+	Now func() time.Time
+}
+
+// Handler processes inbound-message and apology jobs.
+type Handler struct {
+	store     *store.Store
+	processor Processor
+	resolver  Resolver
+	sender    Sender
+	logger    *slog.Logger
+	jobLease  time.Duration
+	now       func() time.Time
+}
+
+// NewHandler returns a Handler. The caller is responsible for the lifetime of
+// the store and the collaborators.
+func NewHandler(opts Options) *Handler {
+	lease := opts.JobLease
+	if lease <= 0 {
+		lease = DefaultJobLease
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Handler{
+		store:     opts.Store,
+		processor: opts.Processor,
+		resolver:  opts.Resolver,
+		sender:    opts.Sender,
+		logger:    opts.Log,
+		jobLease:  lease,
+		now:       now,
+	}
+}
+
+// Process handles one inbound WhatsApp message.
+//
+// A transient failure is returned to asynq so the task is retried with
+// exponential backoff. A permanent failure dead-letters the job, writes one
+// audit row and queues one apology through the outbox. Repeating the same
+// message ID never sends a second reply or creates a second order.
+func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
+	if err := h.validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(task.MessageID) == "" {
+		return jobs.Permanent(errors.New("worker: task has no message id"))
+	}
+
+	jobKey := jobs.MessageJobKey(task.MessageID)
+	claimed, err := h.claim(ctx, jobKey)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		h.logInfo(ctx, "worker: duplicate job skipped", "job_key", jobKey)
+		return nil
+	}
+
+	userID, _, err := h.resolver.ResolveUser(ctx, task.From)
+	if err != nil {
+		// An unknown sender is not a transient condition. Step 3 replaces
+		// this permanent failure with a single polite reply, but the queue
+		// must never spin on a number that cannot be resolved.
+		return h.deadLetter(ctx, task, jobKey, fmt.Errorf("resolve sender: %w", err))
+	}
+
+	reply, err := h.processor.Handle(ctx, userID, task.Text)
+	if err != nil {
+		if jobs.IsPermanent(err) {
+			return h.deadLetter(ctx, task, jobKey, err)
+		}
+		if retryErr := h.markRetry(ctx, jobKey, err); retryErr != nil {
+			return retryErr
+		}
+		return fmt.Errorf("worker: handle message: %w", err)
+	}
+
+	if reply.Text != "" {
+		if err := h.sender.SendText(ctx, task.From, reply.Text); err != nil {
+			if retryErr := h.markRetry(ctx, jobKey, err); retryErr != nil {
+				return retryErr
+			}
+			return fmt.Errorf("worker: send reply: %w", err)
+		}
+	}
+
+	if err := h.complete(ctx, jobKey); err != nil {
+		return err
+	}
+	h.logInfo(ctx, "worker: message handled",
+		"job_key", jobKey,
+		"from", maskPhone(task.From),
+	)
+	return nil
+}
+
+// ProcessApology sends the one apology queued by a dead-lettered job.
+//
+// The apology travels through the same outbox and the same worker guard as any
+// other message, so a retry after the send cannot produce a second apology.
+func (h *Handler) ProcessApology(ctx context.Context, task jobs.Task) error {
+	if err := h.validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(task.MessageID) == "" {
+		return jobs.Permanent(errors.New("worker: apology task has no message id"))
+	}
+
+	jobKey := jobs.ApologyJobKey(task.MessageID)
+	claimed, err := h.claim(ctx, jobKey)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		h.logInfo(ctx, "worker: duplicate apology skipped", "job_key", jobKey)
+		return nil
+	}
+
+	if err := h.sender.SendText(ctx, task.From, task.Text); err != nil {
+		if retryErr := h.markRetry(ctx, jobKey, err); retryErr != nil {
+			return retryErr
+		}
+		return fmt.Errorf("worker: send apology: %w", err)
+	}
+
+	if err := h.complete(ctx, jobKey); err != nil {
+		return err
+	}
+	h.logInfo(ctx, "worker: apology sent", "job_key", jobKey, "from", maskPhone(task.From))
+	return nil
+}
+
+func (h *Handler) validate() error {
+	switch {
+	case h == nil:
+		return errors.New("worker: nil handler")
+	case h.store == nil:
+		return errors.New("worker: handler has no store")
+	case h.processor == nil:
+		return errors.New("worker: handler has no processor")
+	case h.resolver == nil:
+		return errors.New("worker: handler has no resolver")
+	case h.sender == nil:
+		return errors.New("worker: handler has no sender")
+	default:
+		return nil
+	}
+}
+
+// claim takes the database-backed idempotency guard. A duplicate delivery, a
+// finished job or a live claim held by another worker returns false.
+func (h *Handler) claim(ctx context.Context, jobKey string) (bool, error) {
+	now := h.now().UTC()
+	_, err := h.store.Queries().ClaimWorkerJob(ctx, store.ClaimWorkerJobParams{
+		JobKey:      jobKey,
+		StartedAt:   pgtype.Timestamptz{Time: now, Valid: true},
+		StartedAt_2: pgtype.Timestamptz{Time: now.Add(-h.jobLease), Valid: true},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("worker: claim job %s: %w", jobKey, err)
+	}
+	return true, nil
+}
+
+func (h *Handler) markRetry(ctx context.Context, jobKey string, cause error) error {
+	_, err := h.store.Queries().RetryWorkerJob(ctx, store.RetryWorkerJobParams{
+		JobKey:    jobKey,
+		LastError: pgtype.Text{String: truncate(cause), Valid: true},
+		UpdatedAt: pgtype.Timestamptz{Time: h.now().UTC(), Valid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("worker: mark retry %s: %w", jobKey, err)
+	}
+	return nil
+}
+
+func (h *Handler) complete(ctx context.Context, jobKey string) error {
+	_, err := h.store.Queries().CompleteWorkerJob(ctx, store.CompleteWorkerJobParams{
+		JobKey:     jobKey,
+		FinishedAt: pgtype.Timestamptz{Time: h.now().UTC(), Valid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("worker: complete job %s: %w", jobKey, err)
+	}
+	return nil
+}
+
+// deadLetter records the failure and queues exactly one apology. All three
+// writes share a transaction: either the job is failed, audited and apologised
+// for together, or the job stays running and asynq retries it.
+func (h *Handler) deadLetter(ctx context.Context, task jobs.Task, jobKey string, cause error) error {
+	now := h.now().UTC()
+	details, err := json.Marshal(map[string]any{
+		"task_type": string(task.Type),
+		"kind":      task.Kind,
+		"attempts":  1,
+	})
+	if err != nil {
+		return fmt.Errorf("worker: marshal dead-letter audit: %w", err)
+	}
+
+	apologyPayload, err := json.Marshal(jobs.Task{
+		Type:       jobs.TaskSendApology,
+		MessageID:  task.MessageID,
+		From:       task.From,
+		Kind:       task.Kind,
+		Text:       apologyText,
+		ReceivedAt: now,
+	})
+	if err != nil {
+		return fmt.Errorf("worker: marshal apology: %w", err)
+	}
+
+	err = h.store.WithTx(ctx, func(q *store.Queries) error {
+		if _, err := q.FailWorkerJob(ctx, store.FailWorkerJobParams{
+			JobKey:     jobKey,
+			FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+			LastError:  pgtype.Text{String: truncate(cause), Valid: true},
+		}); err != nil {
+			return fmt.Errorf("worker: fail job %s: %w", jobKey, err)
+		}
+
+		if _, err := q.AppendAudit(ctx, store.AppendAuditParams{
+			Actor:      "system",
+			Action:     "job_dead_letter",
+			EntityType: pgtype.Text{String: "job", Valid: true},
+			EntityID:   pgtype.Text{String: jobKey, Valid: true},
+			Details:    details,
+		}); err != nil {
+			return fmt.Errorf("worker: append dead-letter audit: %w", err)
+		}
+
+		// ON CONFLICT DO NOTHING makes the apology idempotent even if a
+		// retry reaches this transaction twice.
+		if _, err := q.InsertOutboxTask(ctx, store.InsertOutboxTaskParams{
+			DedupKey: jobs.ApologyJobKey(task.MessageID),
+			TaskType: string(jobs.TaskSendApology),
+			Payload:  apologyPayload,
+		}); err != nil {
+			return fmt.Errorf("worker: queue apology: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	h.logError(ctx, "worker: job dead-lettered",
+		"job_key", jobKey,
+		"from", maskPhone(task.From),
+		"error", truncate(cause),
+	)
+	return nil
+}
+
+func (h *Handler) loggerOr() *slog.Logger {
+	if h.logger != nil {
+		return h.logger
+	}
+	return slog.Default()
+}
+
+func (h *Handler) logInfo(ctx context.Context, msg string, args ...any) {
+	h.loggerOr().InfoContext(ctx, msg, args...)
+}
+
+func (h *Handler) logError(ctx context.Context, msg string, args ...any) {
+	h.loggerOr().ErrorContext(ctx, msg, args...)
+}
+
+func truncate(err error) string {
+	if err == nil {
+		return ""
+	}
+	const maxLen = 500
+	s := err.Error()
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
+// maskPhone hides the middle of a number so logs stay DPDP-friendly.
+func maskPhone(phone string) string {
+	if phone == "" {
+		return ""
+	}
+	runes := []rune(phone)
+	if len(runes) < 4 {
+		return "****"
+	}
+	return string(runes[:2]) + strings.Repeat("*", len(runes)-4) + string(runes[len(runes)-2:])
+}

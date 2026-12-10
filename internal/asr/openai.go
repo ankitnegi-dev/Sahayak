@@ -115,7 +115,7 @@ func (o *OpenAI) Transcribe(ctx context.Context, audio Audio) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {

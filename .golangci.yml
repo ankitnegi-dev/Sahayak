@@ -1,3 +1,5 @@
+version: "2"
+
 run:
   timeout: 5m
 
@@ -9,11 +11,10 @@ linters:
     - staticcheck
     - unused
     - ineffassign
-
-linters-settings:
-  errcheck:
-    check-type-assertions: true
-    check-blank: false
-  forbidigo:
-    forbid:
-      - '^(fmt\.Print(|f|ln)|print|println)$'
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+    forbidigo:
+      forbid:
+        - pattern: '^(fmt\.Print(|f|ln)|print|println)$'

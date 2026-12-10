@@ -1,12 +1,12 @@
 // Package jobs defines the contract between the API and the worker.
 //
-// The API never processes a message inline. It verifies the webhook, records
-// the message ID for idempotency, enqueues here, and returns 200. The worker
-// picks the job up and does the slow work: downloading audio, transcribing,
-// running the conversation engine and creating bookings.
+// The API never processes a message inline. It verifies the webhook, writes
+// the message ID and its outbox row in one transaction, and returns 200. The
+// worker picks the job up and does the slow work: downloading audio,
+// transcribing, running the conversation engine and creating bookings.
 //
 // This split is what stops a slow ASR provider from causing Meta to time out
-// and retry the webhook. See ADR-002.
+// and retry the webhook. See ADR-002 and ADR-047.
 package jobs
 
 import (
@@ -24,15 +24,11 @@ const (
 	// TaskHandleInboundMessage is the Phase 2 task: transcribe, converse,
 	// and reply.
 	TaskHandleInboundMessage TaskType = "whatsapp:inbound_message"
+
+	// TaskSendApology is the one message sent after a permanent job failure.
+	// It travels through the outbox so a retry cannot send a second apology.
+	TaskSendApology TaskType = "whatsapp:send_apology"
 )
-
-// ErrQueueFull means the broker refused the job because a limit was reached.
-// Callers should treat this as retryable by the sender.
-var ErrQueueFull = errors.New("jobs: queue is full")
-
-// ErrClosed means the publisher has been shut down and is no longer accepting
-// work.
-var ErrClosed = errors.New("jobs: publisher is closed")
 
 // Task is one unit of work handed from the API to the worker.
 //
@@ -99,37 +95,83 @@ func FromWhatsApp(msg whatsapp.IncomingMessage) Task {
 	}
 }
 
-// Publisher enqueues tasks for the worker.
-//
-// Declared in the package that uses it, so the webhook handler depends on the
-// capability rather than on a specific queue implementation. Phase 2 ships a
-// logging implementation for local development; the asynq-backed one replaces
-// it once Redis wiring lands.
+// Publisher enqueues a task for the worker. It is implemented by the asynq
+// adapter in production and by recording fakes in tests.
 type Publisher interface {
 	Publish(ctx context.Context, task Task) error
 }
 
-// LoggingPublisher records tasks to a logger instead of a real queue.
-//
-// This is the Phase 2 default so the webhook can be exercised end to end with
-// no Redis running. It is deliberately obvious in the logs, so nobody mistakes
-// it for a working queue in production. Phase 9 replaces it with the asynq
-// publisher and this type is deleted.
-type LoggingPublisher struct {
-	Log interface {
-		InfoContext(ctx context.Context, msg string, args ...any)
-	}
+// MessageJobKey is the worker guard key for an inbound WhatsApp message.
+// It is deliberately derived from the message ID, not from a phone number or
+// a generated request ID, so every delivery of the same message maps to the
+// same guard row.
+func MessageJobKey(messageID string) string {
+	return "message:" + messageID
 }
 
-// compile-time assertion that LoggingPublisher satisfies the interface.
-var _ Publisher = (*LoggingPublisher)(nil)
+// ApologyJobKey is the worker guard key for the one apology sent after a
+// permanent inbound-message failure.
+func ApologyJobKey(messageID string) string {
+	return "apology:" + messageID
+}
 
-// Publish implements Publisher.
-func (p *LoggingPublisher) Publish(ctx context.Context, task Task) error {
-	p.Log.InfoContext(ctx, "jobs: task enqueued (logging publisher, not a real queue)",
-		"type", string(task.Type),
-		"message_id", task.MessageID,
-		"kind", task.Kind,
-	)
-	return nil
+// OutboxDedupKey is the unique key for the inbound task in message_outbox.
+func OutboxDedupKey(messageID string) string {
+	return "msg:" + messageID
+}
+
+// permanentError marks an error that retrying cannot fix. The worker
+// dead-letters these immediately instead of burning the retry budget.
+type permanentError struct {
+	err error
+}
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+// Permanent wraps err so the worker dead-letters it without retrying.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	if IsPermanent(err) {
+		return err
+	}
+	return &permanentError{err: err}
+}
+
+// IsPermanent reports whether err was wrapped with Permanent.
+func IsPermanent(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pe *permanentError
+	return errors.As(err, &pe)
+}
+
+// RetryDelay returns an exponential backoff delay for the given attempt,
+// capped at max. This is supplied to asynq so retry timing is explicit and
+// testable instead of depending on a library default.
+func RetryDelay(attempt int, base, max time.Duration) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	if base <= 0 {
+		return 0
+	}
+	if max <= 0 {
+		max = base
+	}
+
+	d := base
+	for i := 1; i < attempt; i++ {
+		if d >= max/2 {
+			return max
+		}
+		d *= 2
+	}
+	if d > max {
+		return max
+	}
+	return d
 }

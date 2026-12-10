@@ -1,13 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/whatsapp"
@@ -17,11 +16,20 @@ import (
 // a hard limit means a hostile sender cannot exhaust memory.
 const maxWebhookBody = 1 << 20 // 1 MiB
 
+// Inbox is the transactional inbox and outbox writer.
+//
+// Accept records the WhatsApp message ID and its outbox row in one database
+// transaction. It returns false when the message ID was already accepted.
+// The webhook does not know how the row is later delivered to the worker.
+type Inbox interface {
+	Accept(ctx context.Context, task jobs.Task) (bool, error)
+}
+
 // WebhookDeps are the collaborators the webhook handlers need.
 //
 // Every dependency is an interface declared in the package that uses it. The
-// handlers do not know whether dedup lives in memory or Postgres, nor how jobs
-// are queued. That is what makes them testable with no infrastructure.
+// handlers do not know whether the inbox lives in Postgres or in a test fake.
+// That is what makes them testable with no infrastructure.
 type WebhookDeps struct {
 	// Log receives structured events for every delivery.
 	Log *slog.Logger
@@ -34,11 +42,8 @@ type WebhookDeps struct {
 	// Secret from the dashboard, NOT the access token.
 	AppSecret string
 
-	// Deduper provides idempotency.
-	Deduper whatsapp.Deduper
-
-	// Publisher enqueues work for the worker.
-	Publisher jobs.Publisher
+	// Inbox atomically records the message and its unit of work.
+	Inbox Inbox
 }
 
 // mountWebhook registers the GET verification route and the POST event route.
@@ -92,23 +97,22 @@ func handleWebhookVerify(deps WebhookDeps) http.HandlerFunc {
 
 // handleWebhookEvent handles Meta's POST delivery of an inbound message.
 //
-// The order of operations is the most important part of Phase 2:
+// The order of operations is the most important part of Phase 7:
 //
 //  1. Read the RAW body. Signature verification must run on the exact bytes
 //     Meta sent, before any JSON decoding.
 //  2. Verify the signature. An unverified request never reaches business logic.
 //  3. Decode and normalise.
-//  4. Claim the message ID for idempotency.
-//  5. Enqueue.
-//  6. Commit the claim, marking the message durably handled.
-//  7. Return 200.
+//  4. Accept the message into the transactional inbox. This records the
+//     message ID and its outbox row in one transaction.
+//  5. Return 200.
 //
 // Response codes are chosen deliberately. A verified request, including a
 // duplicate, returns 200: returning an error for a duplicate would make Meta
 // retry it forever. A forged request returns 403: returning 500 would make Meta
 // retry something that can never succeed. A temporary internal failure returns
-// 500 so Meta retries, and the claim protocol ensures the retry is processed
-// rather than swallowed.
+// 500 so Meta retries, and the atomic inbox plus outbox means either both rows
+// committed or neither did, so a retry is never swallowed.
 func handleWebhookEvent(deps WebhookDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -117,7 +121,7 @@ func handleWebhookEvent(deps WebhookDeps) http.HandlerFunc {
 			log = slog.Default()
 		}
 
-		if deps.Deduper == nil || deps.Publisher == nil {
+		if deps.Inbox == nil {
 			log.ErrorContext(ctx, "webhook: not configured")
 			http.Error(w, "webhook not configured", http.StatusServiceUnavailable)
 			return
@@ -167,60 +171,38 @@ func handleWebhookEvent(deps WebhookDeps) http.HandlerFunc {
 
 		accepted, duplicates := 0, 0
 		for _, msg := range messages {
-			// Claim BEFORE enqueue. Claiming first means a redelivery that
-			// arrives while this handler is still running is rejected rather
-			// than producing a second job.
-			err := deps.Deduper.Claim(ctx, msg.ID, time.Now().UTC())
-			if errors.Is(err, whatsapp.ErrDuplicateMessage) {
+			// Without a message ID there is no idempotency key. Accepting it
+			// would mean at-least-once delivery becomes at-least-twice, so
+			// fail loudly and let Meta surface the malformed payload.
+			if strings.TrimSpace(msg.ID) == "" {
+				log.WarnContext(ctx, "webhook: message without id rejected",
+					"type", msg.Type,
+					"from", maskPhone(msg.From),
+				)
+				http.Error(w, "message id required", http.StatusBadRequest)
+				return
+			}
+
+			ok, err := deps.Inbox.Accept(ctx, jobs.FromWhatsApp(msg))
+			if err != nil {
+				// The inbox transaction did not commit. Do NOT ack: a 200
+				// tells Meta the message is handled. A 500 makes Meta retry,
+				// and the atomic insert means the retry cannot be swallowed.
+				log.ErrorContext(ctx, "webhook: inbox accept failed",
+					"error", err,
+					"message_id", msg.ID,
+					"from", maskPhone(msg.From),
+				)
+				http.Error(w, "cannot record message", http.StatusInternalServerError)
+				return
+			}
+			if !ok {
 				duplicates++
 				log.InfoContext(ctx, "webhook: duplicate ignored",
 					"message_id", msg.ID,
 					"from", maskPhone(msg.From),
 				)
 				continue
-			}
-			if err != nil {
-				// The dedup store is unavailable. Do NOT ack: a 200 tells Meta
-				// the message is handled. A 500 makes Meta retry, which is
-				// the safe outcome once the store recovers.
-				log.ErrorContext(ctx, "webhook: claim failed",
-					"error", err,
-					"message_id", msg.ID,
-				)
-				http.Error(w, "cannot record message", http.StatusInternalServerError)
-				return
-			}
-
-			if err := deps.Publisher.Publish(ctx, jobs.FromWhatsApp(msg)); err != nil {
-				// Abort is essential. Without it the claim stays pending,
-				// Meta's retry is rejected as a duplicate, and the parent's
-				// message is lost permanently. Releasing the claim lets the
-				// retry proceed once the queue recovers.
-				if abortErr := deps.Deduper.Abort(ctx, msg.ID); abortErr != nil {
-					log.ErrorContext(ctx, "webhook: abort failed, message may be lost",
-						"error", abortErr,
-						"message_id", msg.ID,
-					)
-				}
-				log.ErrorContext(ctx, "webhook: publish failed",
-					"error", err,
-					"message_id", msg.ID,
-				)
-				http.Error(w, "cannot enqueue message", http.StatusInternalServerError)
-				return
-			}
-
-			// Commit makes the claim durable. Only after this does a further
-			// delivery count as a real duplicate.
-			if err := deps.Deduper.Commit(ctx, msg.ID); err != nil {
-				// The message is safely queued. A commit failure means a retry
-				// may publish a second job, which the worker must also guard
-				// against on message ID. Duplication is recoverable. Message
-				// loss is not, so log loudly and carry on.
-				log.ErrorContext(ctx, "webhook: commit failed, job is queued but unmarked",
-					"error", err,
-					"message_id", msg.ID,
-				)
 			}
 
 			accepted++

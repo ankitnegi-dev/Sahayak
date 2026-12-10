@@ -32,8 +32,9 @@ func (s scriptedTranscriber) Transcribe(ctx context.Context, audio asr.Audio) (a
 		}
 	}
 
-	// The ID is smuggled in through the audio bytes.
-	id := string(audio.Data)
+	// The ID is smuggled in through the audio bytes. The conversion is reused
+	// for several map lookups, so hoisting it is deliberate.
+	id := string(audio.Data) //nolint:staticcheck // reused for multiple lookups
 
 	if err, ok := s.failFor[id]; ok {
 		return asr.Result{}, err

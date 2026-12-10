@@ -1,20 +1,14 @@
 package jobs_test
 
 import (
-	"context"
 	"encoding/json"
-	"io"
-	"log/slog"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/whatsapp"
 )
-
-func discardLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
 
 // The conversion is the only place where a new WhatsApp message type needs a
 // change, so it is worth pinning down field by field.
@@ -106,16 +100,57 @@ func TestTask_PayloadCarriesNoBinaryFields(t *testing.T) {
 	}
 }
 
-func TestLoggingPublisher_AcceptsAndLogs(t *testing.T) {
-	pub := &jobs.LoggingPublisher{Log: discardLogger()}
+// The worker guard is keyed by the WhatsApp message ID, never by the phone
+// number. The same message delivered twice must map to the same key.
+func TestMessageJobKey_KeyedByMessageID(t *testing.T) {
+	if got, want := jobs.MessageJobKey("wamid.ABC"), "message:wamid.ABC"; got != want {
+		t.Errorf("MessageJobKey() = %q, want %q", got, want)
+	}
+	if got, want := jobs.ApologyJobKey("wamid.ABC"), "apology:wamid.ABC"; got != want {
+		t.Errorf("ApologyJobKey() = %q, want %q", got, want)
+	}
+}
 
-	task := jobs.FromWhatsApp(whatsapp.IncomingMessage{
-		ID:   "wamid.ABC",
-		From: "919812345678",
-		Type: whatsapp.MessageTypeText,
-	})
+func TestPermanentError_MarksOnlyPermanentFailures(t *testing.T) {
+	base := errors.New("unknown sender")
+	permanent := jobs.Permanent(base)
 
-	if err := pub.Publish(context.Background(), task); err != nil {
-		t.Errorf("Publish() error = %v, want nil", err)
+	if !jobs.IsPermanent(permanent) {
+		t.Error("IsPermanent() = false for a wrapped permanent error")
+	}
+	if !errors.Is(permanent, base) {
+		t.Error("Permanent() lost the original error")
+	}
+	if jobs.IsPermanent(base) {
+		t.Error("IsPermanent() = true for a plain error")
+	}
+	if jobs.IsPermanent(nil) {
+		t.Error("IsPermanent(nil) = true")
+	}
+}
+
+// RetryDelay must grow exponentially with the retry count and stop at the
+// configured ceiling, so a temporary outage cannot hammer Redis forever.
+func TestRetryDelay_ExponentialAndCapped(t *testing.T) {
+	base := 100 * time.Millisecond
+	max := 2 * time.Second
+
+	tests := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{1, 100 * time.Millisecond},
+		{2, 200 * time.Millisecond},
+		{3, 400 * time.Millisecond},
+		{4, 800 * time.Millisecond},
+		{5, 1600 * time.Millisecond},
+		{6, 2 * time.Second},
+		{20, 2 * time.Second},
+	}
+
+	for _, tt := range tests {
+		if got := jobs.RetryDelay(tt.attempt, base, max); got != tt.want {
+			t.Errorf("RetryDelay(%d) = %v, want %v", tt.attempt, got, tt.want)
+		}
 	}
 }

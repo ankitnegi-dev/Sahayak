@@ -15,8 +15,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
-
-	"github.com/ankitnegi-dev/Sahayak/internal/whatsapp"
 )
 
 func TestIntegration_MigrationsApplyAndRollback(t *testing.T) {
@@ -84,6 +82,33 @@ func TestIntegration_DuplicateMessageIDConcurrent(t *testing.T) {
 	wg.Wait()
 
 	require.Equal(t, int64(1), wins, "exactly one goroutine should win the insert race")
+}
+
+// The inbox is append-only. The old claim/commit protocol released a claim
+// with DELETE; the outbox replaced that protocol, so no code path may remove a
+// processed message ID again. The trigger enforces this for every role, not
+// only for the least-privilege application role.
+func TestIntegration_ProcessedMessagesIsAppendOnly(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	const msgID = "wamid.APPENDONLY1"
+	_, err := pool.Exec(ctx, "INSERT INTO processed_messages (wa_message_id) VALUES ($1)", msgID)
+	require.NoError(t, err)
+
+	_, err = pool.Exec(ctx, "DELETE FROM processed_messages WHERE wa_message_id = $1", msgID)
+	require.Error(t, err, "DELETE must be rejected")
+	require.Contains(t, err.Error(), "append-only")
+
+	_, err = pool.Exec(ctx, "UPDATE processed_messages SET wa_message_id = $1 WHERE wa_message_id = $1", msgID)
+	require.Error(t, err, "UPDATE must be rejected")
+	require.Contains(t, err.Error(), "append-only")
+
+	var count int
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT count(*) FROM processed_messages WHERE wa_message_id = $1", msgID).Scan(&count))
+	require.Equal(t, 1, count, "the rejected mutations must leave the row intact")
 }
 
 func TestIntegration_OrderStatusTransitions(t *testing.T) {
@@ -469,63 +494,4 @@ func TestIntegration_UpdateOrderStatusAndAudit(t *testing.T) {
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM audit_log WHERE entity_id = $1", orderID).Scan(&auditCount)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), auditCount)
-}
-
-func TestIntegration_PostgresDeduper(t *testing.T) {
-	pool := testPool(t)
-	cleanDB(t, pool)
-	ctx := context.Background()
-
-	deduper := NewPostgresDeduper(pool)
-
-	// First claim succeeds.
-	err := deduper.Claim(ctx, "wamid.PG001", time.Now().UTC())
-	require.NoError(t, err)
-
-	// Second claim is a duplicate.
-	err = deduper.Claim(ctx, "wamid.PG001", time.Now().UTC())
-	require.Error(t, err)
-	require.True(t, errors.Is(err, whatsapp.ErrDuplicateMessage))
-
-	// Abort releases the claim.
-	err = deduper.Abort(ctx, "wamid.PG001")
-	require.NoError(t, err)
-
-	// After abort, claim succeeds again.
-	err = deduper.Claim(ctx, "wamid.PG001", time.Now().UTC())
-	require.NoError(t, err)
-
-	// Commit is a no-op but should not error.
-	err = deduper.Commit(ctx, "wamid.PG001")
-	require.NoError(t, err)
-}
-
-func TestIntegration_PostgresDeduperConcurrent(t *testing.T) {
-	pool := testPool(t)
-	cleanDB(t, pool)
-	ctx := context.Background()
-
-	deduper := NewPostgresDeduper(pool)
-	const msgID = "wamid.PGRACE"
-	const goroutines = 50
-
-	var wins int
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-
-	wg.Add(goroutines)
-	for i := 0; i < goroutines; i++ {
-		go func() {
-			defer wg.Done()
-			err := deduper.Claim(ctx, msgID, time.Now().UTC())
-			if err == nil {
-				mu.Lock()
-				wins++
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-
-	require.Equal(t, 1, wins, "exactly one goroutine should win the claim race")
 }

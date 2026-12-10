@@ -63,6 +63,19 @@ type Limit struct {
 	UpdatedAt         pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
 }
 
+type MessageOutbox struct {
+	ID          int64              `db:"id" json:"id"`
+	DedupKey    string             `db:"dedup_key" json:"dedup_key"`
+	TaskType    string             `db:"task_type" json:"task_type"`
+	Payload     []byte             `db:"payload" json:"payload"`
+	Status      string             `db:"status" json:"status"`
+	Attempts    int32              `db:"attempts" json:"attempts"`
+	AvailableAt pgtype.Timestamptz `db:"available_at" json:"available_at"`
+	LastError   pgtype.Text        `db:"last_error" json:"last_error"`
+	CreatedAt   pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	SentAt      pgtype.Timestamptz `db:"sent_at" json:"sent_at"`
+}
+
 type Order struct {
 	ID             pgtype.UUID        `db:"id" json:"id"`
 	UserID         pgtype.UUID        `db:"user_id" json:"user_id"`
@@ -101,4 +114,14 @@ type User struct {
 	Language  string             `db:"language" json:"language"`
 	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
 	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+}
+
+type WorkerJob struct {
+	JobKey     string             `db:"job_key" json:"job_key"`
+	State      string             `db:"state" json:"state"`
+	Attempts   int32              `db:"attempts" json:"attempts"`
+	StartedAt  pgtype.Timestamptz `db:"started_at" json:"started_at"`
+	FinishedAt pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
+	LastError  pgtype.Text        `db:"last_error" json:"last_error"`
+	UpdatedAt  pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
 }

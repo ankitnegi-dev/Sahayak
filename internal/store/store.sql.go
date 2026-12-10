@@ -46,6 +46,116 @@ func (q *Queries) AppendAudit(ctx context.Context, arg AppendAuditParams) (Audit
 	return i, err
 }
 
+const claimOutboxBatch = `-- name: ClaimOutboxBatch :many
+WITH due AS (
+    SELECT message_outbox.id
+    FROM message_outbox
+    WHERE message_outbox.status IN ('pending', 'sending')
+      AND message_outbox.available_at <= $1
+    ORDER BY message_outbox.id
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE message_outbox AS m
+SET status = 'sending',
+    attempts = m.attempts + 1,
+    available_at = $3
+FROM due
+WHERE m.id = due.id
+RETURNING m.id, m.dedup_key, m.task_type, m.payload, m.attempts
+`
+
+type ClaimOutboxBatchParams struct {
+	AvailableAt   pgtype.Timestamptz `db:"available_at" json:"available_at"`
+	Limit         int32              `db:"limit" json:"limit"`
+	AvailableAt_2 pgtype.Timestamptz `db:"available_at_2" json:"available_at_2"`
+}
+
+type ClaimOutboxBatchRow struct {
+	ID       int64  `db:"id" json:"id"`
+	DedupKey string `db:"dedup_key" json:"dedup_key"`
+	TaskType string `db:"task_type" json:"task_type"`
+	Payload  []byte `db:"payload" json:"payload"`
+	Attempts int32  `db:"attempts" json:"attempts"`
+}
+
+func (q *Queries) ClaimOutboxBatch(ctx context.Context, arg ClaimOutboxBatchParams) ([]ClaimOutboxBatchRow, error) {
+	rows, err := q.db.Query(ctx, claimOutboxBatch, arg.AvailableAt, arg.Limit, arg.AvailableAt_2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ClaimOutboxBatchRow{}
+	for rows.Next() {
+		var i ClaimOutboxBatchRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DedupKey,
+			&i.TaskType,
+			&i.Payload,
+			&i.Attempts,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const claimWorkerJob = `-- name: ClaimWorkerJob :one
+INSERT INTO worker_jobs (job_key, state, started_at, attempts)
+VALUES ($1, 'running', $2, 1)
+ON CONFLICT (job_key) DO UPDATE
+SET state = 'running',
+    started_at = $2,
+    attempts = worker_jobs.attempts + 1,
+    updated_at = $2
+WHERE worker_jobs.state = 'retry'
+   OR (worker_jobs.state = 'running' AND worker_jobs.started_at < $3)
+RETURNING job_key, state, attempts
+`
+
+type ClaimWorkerJobParams struct {
+	JobKey      string             `db:"job_key" json:"job_key"`
+	StartedAt   pgtype.Timestamptz `db:"started_at" json:"started_at"`
+	StartedAt_2 pgtype.Timestamptz `db:"started_at_2" json:"started_at_2"`
+}
+
+type ClaimWorkerJobRow struct {
+	JobKey   string `db:"job_key" json:"job_key"`
+	State    string `db:"state" json:"state"`
+	Attempts int32  `db:"attempts" json:"attempts"`
+}
+
+func (q *Queries) ClaimWorkerJob(ctx context.Context, arg ClaimWorkerJobParams) (ClaimWorkerJobRow, error) {
+	row := q.db.QueryRow(ctx, claimWorkerJob, arg.JobKey, arg.StartedAt, arg.StartedAt_2)
+	var i ClaimWorkerJobRow
+	err := row.Scan(&i.JobKey, &i.State, &i.Attempts)
+	return i, err
+}
+
+const completeWorkerJob = `-- name: CompleteWorkerJob :execrows
+UPDATE worker_jobs
+SET state = 'done', finished_at = $2, updated_at = $2, last_error = NULL
+WHERE job_key = $1 AND state = 'running'
+`
+
+type CompleteWorkerJobParams struct {
+	JobKey     string             `db:"job_key" json:"job_key"`
+	FinishedAt pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
+}
+
+func (q *Queries) CompleteWorkerJob(ctx context.Context, arg CompleteWorkerJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeWorkerJob, arg.JobKey, arg.FinishedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countOtherBookingRequests = `-- name: CountOtherBookingRequests :one
 SELECT count(*)::bigint AS total
 FROM booking_requests
@@ -221,6 +331,26 @@ WHERE status = 'pending' AND expires_at < now()
 func (q *Queries) ExpireStaleApprovals(ctx context.Context) error {
 	_, err := q.db.Exec(ctx, expireStaleApprovals)
 	return err
+}
+
+const failWorkerJob = `-- name: FailWorkerJob :execrows
+UPDATE worker_jobs
+SET state = 'failed', finished_at = $2, updated_at = $2, last_error = $3
+WHERE job_key = $1 AND state IN ('running', 'retry')
+`
+
+type FailWorkerJobParams struct {
+	JobKey     string             `db:"job_key" json:"job_key"`
+	FinishedAt pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
+	LastError  pgtype.Text        `db:"last_error" json:"last_error"`
+}
+
+func (q *Queries) FailWorkerJob(ctx context.Context, arg FailWorkerJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, failWorkerJob, arg.JobKey, arg.FinishedAt, arg.LastError)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getApproval = `-- name: GetApproval :one
@@ -506,6 +636,47 @@ func (q *Queries) GetUserByPhone(ctx context.Context, phone string) (User, error
 	return i, err
 }
 
+const getWorkerJob = `-- name: GetWorkerJob :one
+SELECT job_key, state, attempts, started_at, finished_at, last_error, updated_at
+FROM worker_jobs
+WHERE job_key = $1
+`
+
+func (q *Queries) GetWorkerJob(ctx context.Context, jobKey string) (WorkerJob, error) {
+	row := q.db.QueryRow(ctx, getWorkerJob, jobKey)
+	var i WorkerJob
+	err := row.Scan(
+		&i.JobKey,
+		&i.State,
+		&i.Attempts,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.LastError,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const insertOutboxTask = `-- name: InsertOutboxTask :execrows
+INSERT INTO message_outbox (dedup_key, task_type, payload)
+VALUES ($1, $2, $3)
+ON CONFLICT (dedup_key) DO NOTHING
+`
+
+type InsertOutboxTaskParams struct {
+	DedupKey string `db:"dedup_key" json:"dedup_key"`
+	TaskType string `db:"task_type" json:"task_type"`
+	Payload  []byte `db:"payload" json:"payload"`
+}
+
+func (q *Queries) InsertOutboxTask(ctx context.Context, arg InsertOutboxTaskParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertOutboxTask, arg.DedupKey, arg.TaskType, arg.Payload)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const linkFamily = `-- name: LinkFamily :one
 INSERT INTO family_links (child_id, parent_id, status)
 VALUES ($1, $2, $3)
@@ -741,6 +912,64 @@ func (q *Queries) MarkMessageSeen(ctx context.Context, waMessageID string) (int6
 	return result.RowsAffected(), nil
 }
 
+const markOutboxDead = `-- name: MarkOutboxDead :execrows
+UPDATE message_outbox
+SET status = 'dead', last_error = $2
+WHERE id = $1 AND status = 'sending'
+`
+
+type MarkOutboxDeadParams struct {
+	ID        int64       `db:"id" json:"id"`
+	LastError pgtype.Text `db:"last_error" json:"last_error"`
+}
+
+func (q *Queries) MarkOutboxDead(ctx context.Context, arg MarkOutboxDeadParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markOutboxDead, arg.ID, arg.LastError)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markOutboxRetry = `-- name: MarkOutboxRetry :execrows
+UPDATE message_outbox
+SET status = 'pending', available_at = $2, last_error = $3
+WHERE id = $1 AND status = 'sending'
+`
+
+type MarkOutboxRetryParams struct {
+	ID          int64              `db:"id" json:"id"`
+	AvailableAt pgtype.Timestamptz `db:"available_at" json:"available_at"`
+	LastError   pgtype.Text        `db:"last_error" json:"last_error"`
+}
+
+func (q *Queries) MarkOutboxRetry(ctx context.Context, arg MarkOutboxRetryParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markOutboxRetry, arg.ID, arg.AvailableAt, arg.LastError)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markOutboxSent = `-- name: MarkOutboxSent :execrows
+UPDATE message_outbox
+SET status = 'sent', sent_at = $2, last_error = NULL
+WHERE id = $1 AND status = 'sending'
+`
+
+type MarkOutboxSentParams struct {
+	ID     int64              `db:"id" json:"id"`
+	SentAt pgtype.Timestamptz `db:"sent_at" json:"sent_at"`
+}
+
+func (q *Queries) MarkOutboxSent(ctx context.Context, arg MarkOutboxSentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markOutboxSent, arg.ID, arg.SentAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const recordBookingRequest = `-- name: RecordBookingRequest :exec
 INSERT INTO booking_requests (user_id, request_id, created_at)
 VALUES ($1, $2, $3)
@@ -758,6 +987,26 @@ type RecordBookingRequestParams struct {
 func (q *Queries) RecordBookingRequest(ctx context.Context, arg RecordBookingRequestParams) error {
 	_, err := q.db.Exec(ctx, recordBookingRequest, arg.UserID, arg.RequestID, arg.CreatedAt)
 	return err
+}
+
+const retryWorkerJob = `-- name: RetryWorkerJob :execrows
+UPDATE worker_jobs
+SET state = 'retry', last_error = $2, updated_at = $3
+WHERE job_key = $1 AND state = 'running'
+`
+
+type RetryWorkerJobParams struct {
+	JobKey    string             `db:"job_key" json:"job_key"`
+	LastError pgtype.Text        `db:"last_error" json:"last_error"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+}
+
+func (q *Queries) RetryWorkerJob(ctx context.Context, arg RetryWorkerJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, retryWorkerJob, arg.JobKey, arg.LastError, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setKillSwitch = `-- name: SetKillSwitch :execrows

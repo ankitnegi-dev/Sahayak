@@ -958,3 +958,67 @@ already booked.
 **Consequences:** A correction no longer triggers a false rapid repeat. The
 3rd distinct request and the 7th ride thresholds are unchanged. A parent
 with a pending or denied request is not counted as having taken a ride.
+
+---
+
+## ADR-047: Transactional inbox, outbox relay and idempotent worker
+
+**Status:** Accepted
+
+**Context:** ADR-025 described a real crash window: the webhook inserted the
+`processed_messages` row, published to the queue, then committed; a crash
+between the insert and the publish left the message deduped but never
+processed. The `Abort` method deleted the row on a publish failure, but that
+made `processed_messages` mutable and did not cover a crash after the delete
+or after a successful publish. The queue itself also offered no durable
+record of what was still owed to a parent.
+
+**Decision:**
+
+1. The webhook performs one transaction that inserts the WhatsApp message ID
+   into `processed_messages` and a JSON task into `message_outbox`. Either
+   both rows commit or neither does. A Meta retry after a committed
+   transaction is a duplicate; a failure returns non-2xx so Meta retries.
+
+2. `processed_messages` becomes append-only. Migration 00013 revokes UPDATE
+   and DELETE from `sahayak_app` and adds triggers that reject both operations
+   for every role. The old `whatsapp.Deduper` interface, `MemoryDeduper`,
+   `PostgresDeduper` and `Abort` are removed. This supersedes the
+   claim/commit/abort mechanics in ADR-013, ADR-024 and ADR-025, while keeping
+   the unique message ID as the idempotency key. ADR-025 remains in the log as
+   the historical description of the gap.
+
+3. A relay runs beside the worker. It claims due outbox rows with
+   `FOR UPDATE SKIP LOCKED`, publishes to asynq, and marks the row sent. A
+   failed publish is retried with exponential backoff and the row stays
+   pending. A row that exhausts its attempts is marked dead and one
+   `outbox_dead` audit row is written.
+
+4. The worker claims a `worker_jobs` row keyed by the WhatsApp message ID
+   before doing any work. The claim is taken over only when the previous
+   attempt is in `retry` state or its lease expired. A duplicate delivery sees
+   `done`, `failed`, or a live claim and returns without a second reply. Order
+   idempotency remains `booking:<request_id>` in `orders`.
+
+5. A permanent failure marks the job failed, writes one `job_dead_letter`
+   audit row, and queues one apology into the same outbox under
+   `apology:<message_id>`. Because the apology has its own unique outbox key
+   and worker guard, retrying the failed job cannot send a second apology.
+
+6. The worker owns the asynq lifecycle with `Start` and `Shutdown` rather than
+   asynq's `Run`, which installs its own OS signal handler and does not unblock
+   on Windows when `Shutdown` is called. Shutdown waits for in-flight tasks.
+
+7. Retention is an operational job, not part of the request path. `message_outbox`
+   rows that are sent or dead, and `booking_requests` rows, should be deleted
+   after 24 hours. This keeps the outbox small while leaving enough history to
+   investigate a failure from the previous day. No automatic retention is
+   added in this step.
+
+**Consequences:** A committed message is never lost when Redis is down: the
+row waits in Postgres and the relay delivers it when Redis recovers. Delivery
+is at-least-once, so the worker guard and the existing order idempotency key
+are the duplicate boundary. The API no longer needs a dedup interface or a
+publisher, and `cmd/api` cannot mount the webhook without Postgres. The old
+dedup tests were removed with the protocol; the outbox integration tests
+replace them, including the failed-publish and rollback cases.

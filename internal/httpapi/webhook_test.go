@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/httpapi"
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
@@ -23,49 +22,54 @@ const (
 	testSender      = "919812345678"
 )
 
-// recordingPublisher captures published tasks so tests can assert on them.
-type recordingPublisher struct {
-	mu    sync.Mutex
-	tasks []jobs.Task
-	err   error
+// fakeInbox mimics the production inbox: a message ID is accepted at most
+// once, and acceptance is the same operation that stores the outbox row.
+// Failures are injected to prove the webhook never acknowledges them.
+type fakeInbox struct {
+	mu       sync.Mutex
+	seen     map[string]bool
+	accepted []jobs.Task
+	err      error
 }
 
-func (p *recordingPublisher) Publish(_ context.Context, task jobs.Task) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.err != nil {
-		return p.err
+func newFakeInbox() *fakeInbox {
+	return &fakeInbox{seen: make(map[string]bool)}
+}
+
+func (i *fakeInbox) Accept(_ context.Context, task jobs.Task) (bool, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	if i.err != nil {
+		return false, i.err
 	}
-	p.tasks = append(p.tasks, task)
-	return nil
+	if i.seen[task.MessageID] {
+		return false, nil
+	}
+	i.seen[task.MessageID] = true
+	i.accepted = append(i.accepted, task)
+	return true, nil
 }
 
-func (p *recordingPublisher) count() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.tasks)
+func (i *fakeInbox) count() int {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return len(i.accepted)
 }
 
-func (p *recordingPublisher) setError(err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.err = err
+func (i *fakeInbox) first() jobs.Task {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.accepted[0]
 }
 
-func (p *recordingPublisher) first() jobs.Task {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.tasks[0]
+func (i *fakeInbox) setError(err error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.err = err
 }
 
-// failingDeduper simulates a dedup store that is unavailable.
-type failingDeduper struct{ err error }
-
-func (d failingDeduper) Claim(context.Context, string, time.Time) error { return d.err }
-func (d failingDeduper) Commit(context.Context, string) error           { return nil }
-func (d failingDeduper) Abort(context.Context, string) error            { return nil }
-
-func newWebhookRouter(t *testing.T, deduper whatsapp.Deduper, pub jobs.Publisher) http.Handler {
+func newWebhookRouter(t *testing.T, inbox *fakeInbox) http.Handler {
 	t.Helper()
 	return httpapi.NewRouter(httpapi.Deps{
 		Log: discardLogger(),
@@ -73,8 +77,7 @@ func newWebhookRouter(t *testing.T, deduper whatsapp.Deduper, pub jobs.Publisher
 			Log:         discardLogger(),
 			VerifyToken: testVerifyToken,
 			AppSecret:   testAppSecret,
-			Deduper:     deduper,
-			Publisher:   pub,
+			Inbox:       inbox,
 		},
 	})
 }
@@ -141,7 +144,7 @@ const textPayload = `{
 // ---------------------------------------------------------------------------
 
 func TestWebhookVerify_ValidHandshakeEchoesChallenge(t *testing.T) {
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), &recordingPublisher{})
+	r := newWebhookRouter(t, newFakeInbox())
 
 	req := httptest.NewRequest(http.MethodGet,
 		"/webhook?hub.mode=subscribe&hub.verify_token="+testVerifyToken+"&hub.challenge=1158201444", nil)
@@ -173,7 +176,7 @@ func TestWebhookVerify_Rejections(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), &recordingPublisher{})
+			r := newWebhookRouter(t, newFakeInbox())
 
 			rec := httptest.NewRecorder()
 			r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/webhook"+tt.query, nil))
@@ -193,20 +196,19 @@ func TestWebhookVerify_Rejections(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestWebhookEvent_ValidAudioAccepted(t *testing.T) {
-	deduper := whatsapp.NewMemoryDeduper()
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, deduper, pub)
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
 	rec := postWebhook(t, r, audioPayload, testAppSecret)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d. body: %s", rec.Code, http.StatusOK, rec.Body.String())
 	}
-	if pub.count() != 1 {
-		t.Fatalf("published %d tasks, want 1", pub.count())
+	if inbox.count() != 1 {
+		t.Fatalf("accepted %d tasks, want 1", inbox.count())
 	}
 
-	task := pub.first()
+	task := inbox.first()
 	if task.MessageID != testMessageID {
 		t.Errorf("MessageID = %q, want %q", task.MessageID, testMessageID)
 	}
@@ -228,15 +230,15 @@ func TestWebhookEvent_ValidAudioAccepted(t *testing.T) {
 }
 
 func TestWebhookEvent_ValidTextAccepted(t *testing.T) {
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
 	rec := postWebhook(t, r, textPayload, testAppSecret)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
 	}
-	task := pub.first()
+	task := inbox.first()
 	if task.Kind != whatsapp.MessageTypeText {
 		t.Errorf("Kind = %q, want %q", task.Kind, whatsapp.MessageTypeText)
 	}
@@ -247,10 +249,9 @@ func TestWebhookEvent_ValidTextAccepted(t *testing.T) {
 
 // The single most important test in the project: a retried delivery must not
 // produce a second job, or the parent gets two cabs.
-func TestWebhookEvent_DuplicateDeliveryEnqueuedOnce(t *testing.T) {
-	deduper := whatsapp.NewMemoryDeduper()
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, deduper, pub)
+func TestWebhookEvent_DuplicateDeliveryAcceptedOnce(t *testing.T) {
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
 	for i := 0; i < 5; i++ {
 		rec := postWebhook(t, r, audioPayload, testAppSecret)
@@ -259,18 +260,15 @@ func TestWebhookEvent_DuplicateDeliveryEnqueuedOnce(t *testing.T) {
 		}
 	}
 
-	if pub.count() != 1 {
-		t.Errorf("published %d tasks after 5 deliveries, want exactly 1", pub.count())
-	}
-	if deduper.Len() != 1 {
-		t.Errorf("deduper holds %d IDs, want 1", deduper.Len())
+	if inbox.count() != 1 {
+		t.Errorf("accepted %d tasks after 5 deliveries, want exactly 1", inbox.count())
 	}
 }
 
 func TestWebhookEvent_DuplicateStillReturns200(t *testing.T) {
 	// Returning an error for a duplicate would make Meta retry it forever.
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
 	postWebhook(t, r, textPayload, testAppSecret)
 	rec := postWebhook(t, r, textPayload, testAppSecret)
@@ -291,24 +289,24 @@ func TestWebhookEvent_BadSignatureRejected(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pub := &recordingPublisher{}
-			r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
+			inbox := newFakeInbox()
+			r := newWebhookRouter(t, inbox)
 
 			rec := postWebhook(t, r, audioPayload, tt.secret)
 
 			if rec.Code != tt.want {
 				t.Errorf("status = %d, want %d", rec.Code, tt.want)
 			}
-			if pub.count() != 0 {
-				t.Error("a request with a bad signature reached the publisher")
+			if inbox.count() != 0 {
+				t.Error("a request with a bad signature reached the inbox")
 			}
 		})
 	}
 }
 
 func TestWebhookEvent_TamperedBodyRejected(t *testing.T) {
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
 	// Sign the genuine payload, then send a different body under that
 	// signature. This is the classic replay-and-tamper attack.
@@ -321,14 +319,14 @@ func TestWebhookEvent_TamperedBodyRejected(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
-	if pub.count() != 0 {
-		t.Error("body that did not match its signature reached the publisher")
+	if inbox.count() != 0 {
+		t.Error("body that did not match its signature reached the inbox")
 	}
 }
 
 func TestWebhookEvent_MissingSignatureRejected(t *testing.T) {
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
 	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewBufferString(audioPayload))
 	rec := httptest.NewRecorder()
@@ -337,8 +335,8 @@ func TestWebhookEvent_MissingSignatureRejected(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
-	if pub.count() != 0 {
-		t.Error("unsigned request reached the publisher")
+	if inbox.count() != 0 {
+		t.Error("unsigned request reached the inbox")
 	}
 }
 
@@ -356,32 +354,32 @@ func TestWebhookEvent_MalformedJSONRejected(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pub := &recordingPublisher{}
-			r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
+			inbox := newFakeInbox()
+			r := newWebhookRouter(t, inbox)
 
 			rec := postWebhook(t, r, tt.body, testAppSecret)
 
 			if rec.Code != tt.want {
 				t.Errorf("status = %d, want %d", rec.Code, tt.want)
 			}
-			if pub.count() != 0 {
-				t.Error("malformed body reached the publisher")
+			if inbox.count() != 0 {
+				t.Error("malformed body reached the inbox")
 			}
 		})
 	}
 }
 
 func TestWebhookEvent_EmptyBodyRejected(t *testing.T) {
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
 	rec := postWebhook(t, r, "", testAppSecret)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
 	}
-	if pub.count() != 0 {
-		t.Error("empty body reached the publisher")
+	if inbox.count() != 0 {
+		t.Error("empty body reached the inbox")
 	}
 }
 
@@ -408,150 +406,62 @@ func TestWebhookEvent_StatusOnlyDeliveryIsNoOp(t *testing.T) {
 	  }]
 	}`
 
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
 	rec := postWebhook(t, r, statusPayload, testAppSecret)
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
 	}
-	if pub.count() != 0 {
-		t.Errorf("published %d tasks for a status-only delivery, want 0", pub.count())
+	if inbox.count() != 0 {
+		t.Errorf("accepted %d tasks for a status-only delivery, want 0", inbox.count())
 	}
 }
 
-// A dedup store failure must NOT be acknowledged, otherwise the message is
-// silently lost forever.
-func TestWebhookEvent_DedupFailureReturns500(t *testing.T) {
-	pub := &recordingPublisher{}
-	deduper := failingDeduper{err: errors.New("database down")}
-	r := newWebhookRouter(t, deduper, pub)
+// This is the requirement that protects against message loss: if the inbox
+// transaction cannot commit, the handler must never return 200. Meta will
+// retry, and the atomic inbox plus outbox insert means either both land or
+// neither does.
+func TestWebhookEvent_InboxFailureReturns500(t *testing.T) {
+	inbox := newFakeInbox()
+	inbox.setError(errors.New("database down"))
+	r := newWebhookRouter(t, inbox)
 
 	rec := postWebhook(t, r, audioPayload, testAppSecret)
 
 	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		t.Errorf("status = %d, want %d. A 2xx would tell Meta the message was handled even though nothing was stored.", rec.Code, http.StatusInternalServerError)
 	}
-	if pub.count() != 0 {
-		t.Error("task published even though dedup failed")
+	if inbox.count() != 0 {
+		t.Error("task recorded even though the inbox transaction failed")
 	}
 }
 
-// Regression test for the message-loss bug.
-//
-// When publishing fails, the handler must release its dedup claim. If it does
-// not, Meta's retry is rejected as a duplicate and the parent's message is
-// never queued, yet Meta has been told 200 and stops retrying. The message is
-// then lost forever with no error anywhere.
-func TestWebhookEvent_RetryAfterPublishFailureIsNotLost(t *testing.T) {
-	deduper := whatsapp.NewMemoryDeduper()
-	pub := &recordingPublisher{err: errors.New("redis unavailable")}
-	r := newWebhookRouter(t, deduper, pub)
+// Once the inbox transaction has committed, a Meta retry is a duplicate and
+// gets 200 even if the queue is down. The outbox row is already durable and
+// the relay will deliver it later. This is the fix for ADR-025.
+func TestWebhookEvent_CommittedMessageIsDuplicateEvenWhenQueueIsDown(t *testing.T) {
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
 
-	// First attempt: the queue is down.
 	first := postWebhook(t, r, audioPayload, testAppSecret)
-	if first.Code != http.StatusInternalServerError {
-		t.Fatalf("first attempt status = %d, want 500", first.Code)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first attempt status = %d, want 200", first.Code)
 	}
 
-	// The queue recovers and Meta retries.
-	pub.setError(nil)
+	// The relay has not delivered anything yet. Meta retries anyway.
 	second := postWebhook(t, r, audioPayload, testAppSecret)
-
 	if second.Code != http.StatusOK {
 		t.Fatalf("retry status = %d, want 200", second.Code)
 	}
-	if pub.count() != 1 {
-		t.Fatalf("published %d tasks after a retry, want exactly 1. "+
-			"A retry swallowed as a duplicate means the message was lost forever.", pub.count())
-	}
-}
-
-// After a successful delivery, a redelivery must not publish again.
-func TestWebhookEvent_CommitMakesRedeliveryADuplicate(t *testing.T) {
-	deduper := whatsapp.NewMemoryDeduper()
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, deduper, pub)
-
-	postWebhook(t, r, audioPayload, testAppSecret)
-	second := postWebhook(t, r, audioPayload, testAppSecret)
-
-	if second.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200", second.Code)
-	}
-	if pub.count() != 1 {
-		t.Errorf("published %d tasks, want 1", pub.count())
-	}
-}
-
-// A second publish failure after a claim must leave the message re-claimable.
-func TestWebhookEvent_TwoPublishFailuresThenSuccess(t *testing.T) {
-	deduper := whatsapp.NewMemoryDeduper()
-	pub := &recordingPublisher{err: errors.New("redis unavailable")}
-	r := newWebhookRouter(t, deduper, pub)
-
-	for i := 0; i < 3; i++ {
-		if rec := postWebhook(t, r, audioPayload, testAppSecret); rec.Code != http.StatusInternalServerError {
-			t.Fatalf("attempt %d status = %d, want 500", i, rec.Code)
-		}
-	}
-
-	pub.setError(nil)
-	if rec := postWebhook(t, r, audioPayload, testAppSecret); rec.Code != http.StatusOK {
-		t.Fatalf("final attempt status = %d, want 200", rec.Code)
-	}
-	if pub.count() != 1 {
-		t.Errorf("published %d tasks, want 1", pub.count())
-	}
-}
-
-func TestWebhookEvent_PublishFailureReturns500(t *testing.T) {
-	pub := &recordingPublisher{err: errors.New("redis unavailable")}
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), pub)
-
-	rec := postWebhook(t, r, audioPayload, testAppSecret)
-
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
-	}
-}
-
-// The webhook route must not be mounted at all when it is not fully wired.
-func TestRouter_WebhookNotMountedWhenUnconfigured(t *testing.T) {
-	r := httpapi.NewRouter(httpapi.Deps{Log: discardLogger()})
-
-	rec := httptest.NewRecorder()
-	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewBufferString(audioPayload)))
-
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusNotFound)
-	}
-}
-
-// Two simultaneous deliveries of the same message must enqueue exactly once.
-func TestWebhookEvent_ConcurrentDuplicatesEnqueuedOnce(t *testing.T) {
-	deduper := whatsapp.NewMemoryDeduper()
-	pub := &recordingPublisher{}
-	r := newWebhookRouter(t, deduper, pub)
-
-	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			postWebhook(t, r, audioPayload, testAppSecret)
-		}()
-	}
-	wg.Wait()
-
-	if pub.count() != 1 {
-		t.Errorf("published %d tasks from 20 concurrent duplicate deliveries, want 1", pub.count())
+	if inbox.count() != 1 {
+		t.Fatalf("accepted %d tasks, want exactly 1", inbox.count())
 	}
 }
 
 func TestWebhookEvent_ResponseIsJSON(t *testing.T) {
-	r := newWebhookRouter(t, whatsapp.NewMemoryDeduper(), &recordingPublisher{})
+	r := newWebhookRouter(t, newFakeInbox())
 
 	rec := postWebhook(t, r, textPayload, testAppSecret)
 
@@ -569,5 +479,74 @@ func TestWebhookEvent_ResponseIsJSON(t *testing.T) {
 	}
 	if body.Status != "ok" || body.Accepted != 1 || body.Duplicate != 0 {
 		t.Errorf("response = %+v, want status ok accepted 1 duplicates 0", body)
+	}
+}
+
+// The webhook route must not be mounted at all when it is not fully wired.
+func TestRouter_WebhookNotMountedWhenUnconfigured(t *testing.T) {
+	r := httpapi.NewRouter(httpapi.Deps{Log: discardLogger()})
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewBufferString(audioPayload)))
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+}
+
+// Two simultaneous deliveries of the same message must enqueue exactly once.
+func TestWebhookEvent_ConcurrentDuplicatesAcceptedOnce(t *testing.T) {
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			postWebhook(t, r, audioPayload, testAppSecret)
+		}()
+	}
+	wg.Wait()
+
+	if inbox.count() != 1 {
+		t.Errorf("accepted %d tasks from 20 concurrent duplicate deliveries, want 1", inbox.count())
+	}
+}
+
+// TestWebhookEvent_EmptyMessageIDRejected guards the inbox contract: without
+// a message ID there is no idempotency key, so the delivery must fail loudly.
+func TestWebhookEvent_EmptyMessageIDRejected(t *testing.T) {
+	const emptyIDPayload = `{
+	  "object": "whatsapp_business_account",
+	  "entry": [{
+	    "id": "102290129340398",
+	    "changes": [{
+	      "field": "messages",
+	      "value": {
+	        "messaging_product": "whatsapp",
+	        "metadata": {"display_phone_number": "15550001111", "phone_number_id": "15550001111"},
+	        "messages": [{
+	          "from": "919812345678",
+	          "id": "",
+	          "timestamp": "1603059201",
+	          "type": "text",
+	          "text": {"body": "hi"}
+	        }]
+	      }
+	    }]
+	  }]
+	}`
+
+	inbox := newFakeInbox()
+	r := newWebhookRouter(t, inbox)
+
+	rec := postWebhook(t, r, emptyIDPayload, testAppSecret)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if inbox.count() != 0 {
+		t.Error("empty message ID reached the inbox")
 	}
 }
