@@ -5,6 +5,7 @@ package outbox_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -206,6 +207,86 @@ func TestInbox_FailedPublishDoesNotLoseMessage(t *testing.T) {
 	require.Equal(t, "sent", outboxStatus(t, pool, "msg:wamid.ADR025"))
 }
 
+func TestRelay_RetryLastErrorRedactsMessageText(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	st := store.NewStore(pool)
+	inbox := outbox.NewInbox(st)
+	task := testTask("wamid.REDACT_RETRY")
+	pub := &recordingPublisher{err: fmt.Errorf("publish %q to +%s failed", task.Text, task.From)}
+	now := time.Now().UTC()
+	relay := &outbox.Relay{
+		Store:       st,
+		Publisher:   pub,
+		Log:         discardLogger(),
+		BatchSize:   10,
+		Lease:       time.Minute,
+		MaxAttempts: 5,
+		BaseBackoff: time.Second,
+		MaxBackoff:  time.Minute,
+		Now:         func() time.Time { return now },
+	}
+
+	accepted, err := inbox.Accept(ctx, task)
+	require.NoError(t, err)
+	require.True(t, accepted)
+
+	now = time.Now().UTC().Add(time.Second)
+	result, err := relay.DrainOnce(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Retried)
+
+	var lastError string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT last_error FROM message_outbox WHERE dedup_key = $1",
+		"msg:wamid.REDACT_RETRY").Scan(&lastError))
+	require.NotContains(t, lastError, task.Text, "message_outbox.last_error must not contain message text")
+	require.NotContains(t, lastError, task.From, "message_outbox.last_error must not contain a phone number")
+	require.Contains(t, lastError, "[redacted]")
+}
+
+func TestRelay_DeadLastErrorRedactsMessageText(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	st := store.NewStore(pool)
+	inbox := outbox.NewInbox(st)
+	task := testTask("wamid.REDACT_DEAD")
+	pub := &recordingPublisher{err: fmt.Errorf("publish %q to +%s failed", task.Text, task.From)}
+	now := time.Now().UTC()
+	relay := &outbox.Relay{
+		Store:       st,
+		Publisher:   pub,
+		Log:         discardLogger(),
+		BatchSize:   10,
+		Lease:       time.Minute,
+		MaxAttempts: 1,
+		BaseBackoff: time.Second,
+		MaxBackoff:  time.Minute,
+		Now:         func() time.Time { return now },
+	}
+
+	accepted, err := inbox.Accept(ctx, task)
+	require.NoError(t, err)
+	require.True(t, accepted)
+
+	now = time.Now().UTC().Add(time.Second)
+	result, err := relay.DrainOnce(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Dead)
+
+	var lastError string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT last_error FROM message_outbox WHERE dedup_key = $1",
+		"msg:wamid.REDACT_DEAD").Scan(&lastError))
+	require.NotContains(t, lastError, task.Text, "message_outbox.last_error must not contain message text")
+	require.NotContains(t, lastError, task.From, "message_outbox.last_error must not contain a phone number")
+	require.Contains(t, lastError, "[redacted]")
+}
+
 func TestRelay_PublishFailureRetriesWithBackoffThenSucceeds(t *testing.T) {
 	pool := testutil.Postgres(t)
 	testutil.CleanDB(t, pool)
@@ -253,6 +334,9 @@ func TestRelay_PublishFailureRetriesWithBackoffThenSucceeds(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, result.Sent)
 	require.Equal(t, "sent", outboxStatus(t, pool, "msg:wamid.BACKOFF"))
+	require.Equal(t, 0, countRows(t, pool,
+		"SELECT count(*) FROM message_outbox WHERE dedup_key = $1 AND last_error IS NOT NULL",
+		"msg:wamid.BACKOFF"), "success must clear last_error")
 }
 
 func TestRelay_ExhaustedPublishAttemptsDeadLettersWithAudit(t *testing.T) {

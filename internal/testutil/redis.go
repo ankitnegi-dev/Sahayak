@@ -4,8 +4,10 @@ package testutil
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/hibiken/asynq"
@@ -19,9 +21,13 @@ import (
 const TestRedisDB = 15
 
 // RedisOptions parses TEST_REDIS_URL and refuses any database other than 15.
+//
+// An unset URL is an error. Guessing a database is how a destructive test
+// helper ends up flushing development state after an environment change.
 func RedisOptions(raw string) (asynq.RedisClientOpt, error) {
-	if raw == "" {
-		raw = "redis://127.0.0.1:6379/15"
+	if strings.TrimSpace(raw) == "" {
+		return asynq.RedisClientOpt{}, errors.New(
+			"TEST_REDIS_URL is not set: integration tests require an explicit Redis test database, for example redis://127.0.0.1:6379/15 (database 15)")
 	}
 
 	opts, err := redis.ParseURL(raw)

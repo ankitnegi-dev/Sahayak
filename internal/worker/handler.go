@@ -140,7 +140,7 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 		if jobs.IsPermanent(err) {
 			return h.deadLetter(ctx, task, jobKey, err)
 		}
-		if retryErr := h.markRetry(ctx, jobKey, err); retryErr != nil {
+		if retryErr := h.markRetry(ctx, jobKey, task.Text, err); retryErr != nil {
 			return retryErr
 		}
 		return fmt.Errorf("worker: handle message: %w", err)
@@ -148,7 +148,7 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 
 	if reply.Text != "" {
 		if err := h.sender.SendText(ctx, task.From, reply.Text); err != nil {
-			if retryErr := h.markRetry(ctx, jobKey, err); retryErr != nil {
+			if retryErr := h.markRetry(ctx, jobKey, task.Text, err); retryErr != nil {
 				return retryErr
 			}
 			return fmt.Errorf("worker: send reply: %w", err)
@@ -188,7 +188,7 @@ func (h *Handler) ProcessApology(ctx context.Context, task jobs.Task) error {
 	}
 
 	if err := h.sender.SendText(ctx, task.From, task.Text); err != nil {
-		if retryErr := h.markRetry(ctx, jobKey, err); retryErr != nil {
+		if retryErr := h.markRetry(ctx, jobKey, task.Text, err); retryErr != nil {
 			return retryErr
 		}
 		return fmt.Errorf("worker: send apology: %w", err)
@@ -236,10 +236,10 @@ func (h *Handler) claim(ctx context.Context, jobKey string) (bool, error) {
 	return true, nil
 }
 
-func (h *Handler) markRetry(ctx context.Context, jobKey string, cause error) error {
+func (h *Handler) markRetry(ctx context.Context, jobKey, messageText string, cause error) error {
 	_, err := h.store.Queries().RetryWorkerJob(ctx, store.RetryWorkerJobParams{
 		JobKey:    jobKey,
-		LastError: pgtype.Text{String: truncate(cause), Valid: true},
+		LastError: pgtype.Text{String: jobs.SanitizeError(cause, messageText), Valid: true},
 		UpdatedAt: pgtype.Timestamptz{Time: h.now().UTC(), Valid: true},
 	})
 	if err != nil {
@@ -264,6 +264,7 @@ func (h *Handler) complete(ctx context.Context, jobKey string) error {
 // for together, or the job stays running and asynq retries it.
 func (h *Handler) deadLetter(ctx context.Context, task jobs.Task, jobKey string, cause error) error {
 	now := h.now().UTC()
+	safeCause := jobs.SanitizeError(cause, task.Text)
 	details, err := json.Marshal(map[string]any{
 		"task_type": string(task.Type),
 		"kind":      task.Kind,
@@ -289,7 +290,7 @@ func (h *Handler) deadLetter(ctx context.Context, task jobs.Task, jobKey string,
 		if _, err := q.FailWorkerJob(ctx, store.FailWorkerJobParams{
 			JobKey:     jobKey,
 			FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
-			LastError:  pgtype.Text{String: truncate(cause), Valid: true},
+			LastError:  pgtype.Text{String: safeCause, Valid: true},
 		}); err != nil {
 			return fmt.Errorf("worker: fail job %s: %w", jobKey, err)
 		}
@@ -322,7 +323,7 @@ func (h *Handler) deadLetter(ctx context.Context, task jobs.Task, jobKey string,
 	h.logError(ctx, "worker: job dead-lettered",
 		"job_key", jobKey,
 		"from", maskPhone(task.From),
-		"error", truncate(cause),
+		"error", safeCause,
 	)
 	return nil
 }
@@ -340,18 +341,6 @@ func (h *Handler) logInfo(ctx context.Context, msg string, args ...any) {
 
 func (h *Handler) logError(ctx context.Context, msg string, args ...any) {
 	h.loggerOr().ErrorContext(ctx, msg, args...)
-}
-
-func truncate(err error) string {
-	if err == nil {
-		return ""
-	}
-	const maxLen = 500
-	s := err.Error()
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen]
 }
 
 // maskPhone hides the middle of a number so logs stay DPDP-friendly.

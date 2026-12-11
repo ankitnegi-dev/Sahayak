@@ -1022,3 +1022,194 @@ are the duplicate boundary. The API no longer needs a dedup interface or a
 publisher, and `cmd/api` cannot mount the webhook without Postgres. The old
 dedup tests were removed with the protocol; the outbox integration tests
 replace them, including the failed-publish and rollback cases.
+
+---
+
+## ADR-048: Approved template fallback for the 24-hour window
+
+**Status:** Accepted
+
+**Context:** Meta only permits free-form service messages inside a 24-hour
+customer service window that opens when the user last messaged the business.
+Approval requests are business-initiated: a child may not have messaged the
+bot recently, so a text message can be rejected with error code 131047. The
+notification is what makes an approval possible, so silently dropping it
+leaves the parent waiting for a decision that cannot arrive.
+
+**Decision:**
+
+1. `notify.Notifier` sends the conversation notification as a text message
+   through `POST /<phone-number-id>/messages` with the access token in the
+   `Authorization: Bearer` header. The token is never placed in the URL,
+   logged, or written to an audit row.
+
+2. When Meta rejects the text with error code 131047, the notifier writes a
+   `notification_window_closed` audit row containing only the error code and
+   sends the configured approved template. The template is configured by
+   `WHATSAPP_TEMPLATE_NAME` and `WHATSAPP_TEMPLATE_LANGUAGE`; it must have one
+   positional body parameter. The original notification text fills that
+   parameter. A successful fallback writes `notification_template_sent`.
+
+3. A fallback failure writes `notification_template_failed` and returns
+   `conversation.ErrRecipientUnreachable`. The engine then voids the pending
+   approval, returns the conversation to idle and tells the parent that the
+   family could not be reached. Waiting longer cannot help because the child
+   never received the request.
+
+4. Only 131047 triggers a fallback. Throttling (130429), timeouts and
+   malformed responses return an error after one attempt. The notifier does
+   not retry internally; the worker's job guard and asynq retry policy own
+   retries.
+
+5. Production configuration requires the access token, phone number ID,
+   template name and template language. `notify.New` independently rejects a
+   missing sender, template name or language so a misconfigured worker fails
+   at startup rather than at the first approval.
+
+6. Audit details and logs contain the user ID, a masked phone number, error
+   codes and the template name. They never contain message text, the full
+   phone number, the access token or the app secret.
+
+**Consequences:** A child outside the 24-hour window can still receive an
+approval request through the approved utility template. A parent is never left
+in a dead approval state when both delivery paths fail. The template content is
+an operational asset: if it is missing, unapproved or has a different parameter
+count, the fallback fails loudly in the audit log and the parent is told to try
+again later.
+
+---
+
+## ADR-049: Split approval-request and plain-notice templates
+
+**Status:** Accepted
+
+**Context:** ADR-048 used one template and put the entire notification sentence
+into its single body parameter. That works for an ordinary notice, but an
+approval request must carry a destination, a short code and the exact reply
+instructions. Formatting all of that into one opaque parameter makes the
+approved template wording irrelevant and leaves the child without the values
+when the operationally configured template differs. The template needs typed
+positional parameters so Meta can review the wording and the code can prove the
+values are present.
+
+**Decision:**
+
+1. Configuration has two template names and one shared language:
+   `WHATSAPP_APPROVAL_TEMPLATE_NAME`, `WHATSAPP_NOTICE_TEMPLATE_NAME` and
+   `WHATSAPP_TEMPLATE_LANGUAGE`. Production requires both names. `notify.New`
+   rejects either name being empty, and `cmd/worker` refuses to start in
+   production rather than selecting the fake notifier.
+
+2. The approval template is `sahayak_approval_request`, category utility. Its
+   exact body is:
+   `Sahayak approval needed: ride to {{1}}. Reply APPROVE {{2}} or DENY {{3}}. This request expires in 15 minutes.`
+   Positional parameters are `[destination, code, code]`. The code is supplied
+   twice so the template can show the literal APPROVE and DENY forms without
+   repeating a placeholder number.
+
+3. The notice template is `sahayak_notice`, category utility. Its exact body
+   is `Sahayak update: {{1}}` with one positional parameter containing the
+   notice text.
+
+4. `conversation.Notifier` has `Notify(ctx, userID, text)` and
+   `NotifyApproval(ctx, userID, destination, code)`. The engine passes the
+   fields, not a preformatted sentence. The free-form approval text is
+   `Approval needed: ride to <destination>. Reply APPROVE <code> or DENY <code>. This request expires in 15 minutes.`
+
+5. When Meta returns 131047, the notifier sends the matching template for the
+   kind of message. The approval path fills all three positional parameters and
+   the notice path fills one. Tests render the approved body with the sent
+   parameters and assert that the destination, code, and the exact
+   `Reply APPROVE <code> or DENY <code>` instructions reach the child.
+
+6. Template names, language and error codes may appear in audit details and
+   logs. Destination, code, message text, phone numbers, access tokens and app
+   secrets must not.
+
+**Consequences:** Two utility templates must be created and approved in WhatsApp
+Manager. The approval template now carries the information a child needs even
+when the 24-hour window is closed. The single-template details in ADR-048 are
+superseded by this ADR; its window, fallback, error and audit decisions remain.
+
+---
+
+## ADR-050: Outbox payload retention and stored-error redaction
+
+**Status:** Accepted
+
+**Context:** `message_outbox.payload` is the JSON form of a `jobs.Task`. For a
+text message it contains the sender phone number (`from`) and the message body
+(`text`). For a voice note it contains the media ID, not the audio bytes.
+`last_error` on `message_outbox` and `worker_jobs` could previously contain a
+raw provider error, which might echo the message text or a phone number. Those
+rows are durable until something deletes them.
+
+**Decision:**
+
+1. `message_outbox.payload` is not rewritten after a successful send. It is the
+   durable record of what was queued and is needed to diagnose a failure. It
+   contains the task fields, including `from` and `text`, but never audio bytes.
+   The row is deleted by retention, not redacted in place.
+
+2. On success, `MarkOutboxSent` clears `message_outbox.last_error`.
+   `CompleteWorkerJob` clears `worker_jobs.last_error`. The payload and the safe
+   job key (`message:<wamid>` or `apology:<wamid>`) remain.
+
+3. On retry and dead-letter, both error columns are written with
+   `jobs.SanitizeError`. It replaces the task text with `[redacted]`, masks any
+   remaining phone number, and caps the string at 500 bytes. Tests cover both
+   tables and both retry and dead-letter paths, including a provider error that
+   deliberately contains the text and number.
+
+4. Retention is a Phase 9 operational task, not part of Phase 7a. It will
+   delete `message_outbox` rows in `sent` or `dead` state older than 24 hours,
+   `worker_jobs` rows in `done` or `failed` state older than 24 hours, and
+   `booking_requests` older than 24 hours. It must never delete
+   `processed_messages`, which is the append-only inbox and the duplicate
+   boundary. The job will report counts and failures as metrics and will run
+   outside the request path.
+
+5. `worker_jobs.last_error` and `message_outbox.last_error` are operational
+   diagnostics, not user-facing content. Logs use the same sanitized string.
+
+**Consequences:** Message text and phone numbers remain in completed outbox
+payloads until the Phase 9 retention job runs, and indefinitely until that job
+exists. Access is limited to the application role and the database operator.
+Error columns no longer add a second copy of the message text or a full phone
+number.
+
+---
+
+## ADR-051: worker_jobs lease and crash recovery
+
+**Status:** Accepted
+
+**Context:** A worker can claim a `worker_jobs` row and die before it calls
+complete or retry. Without a lease the row would stay `running` forever and
+every redelivery would be skipped.
+
+**Decision:**
+
+1. The lease is anchored at `worker_jobs.started_at`; there is no separate
+   lease column. `ClaimWorkerJob` takes over a row when its state is `retry` or
+   when its state is `running` and `started_at < now - JobLease`. `JobLease`
+   defaults to two minutes and is configurable on the handler for tests.
+
+2. A take-over updates the same row to `running`, resets `started_at`, and
+   increments `attempts`. The unique `job_key` is unchanged, so the job remains
+   the same idempotency unit. `TestWorker_StaleRunningClaimIsRecovered` claims a
+   job, leaves it running to simulate a crash, advances the injected clock past
+   the lease, and proves the redelivery processes once, sends once, and marks
+   the row `done` with `attempts = 2`.
+
+3. Recovery is at-least-once for external side effects. If a worker dies after
+   the reply was accepted by Meta but before `CompleteWorkerJob`, a redelivery
+   can send the same reply again. Order creation remains idempotent through
+   `booking:<request_id>`, so a crash cannot create a second order. Exactly-once
+   external sends would require a transactional reply outbox and a provider
+   idempotency key; that is a later phase, not Phase 7a.
+
+**Consequences:** A crashed worker no longer blocks a message forever. A stale
+claim is recovered after the lease, and the database guard still prevents two
+live workers from running the same job. The remaining duplicate-reply window is
+documented here rather than hidden.

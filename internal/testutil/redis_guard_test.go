@@ -30,12 +30,17 @@ func TestRedisOptions_AcceptsTestDatabase(t *testing.T) {
 	}
 }
 
-func TestRedisOptions_DefaultIsTestDatabase(t *testing.T) {
-	opts, err := RedisOptions("")
-	if err != nil {
-		t.Fatalf("RedisOptions(default) error = %v", err)
+// An unset TEST_REDIS_URL must fail, not fall back to a guessed database.
+// A silent default is how a developer ends up flushing real queued work.
+func TestRedisOptions_RejectsUnsetURL(t *testing.T) {
+	_, err := RedisOptions("")
+	if err == nil {
+		t.Fatal("RedisOptions(\"\") accepted an unset URL, want refusal")
 	}
-	if opts.DB != TestRedisDB {
-		t.Errorf("DB = %d, want %d", opts.DB, TestRedisDB)
+	if !strings.Contains(err.Error(), "TEST_REDIS_URL") {
+		t.Errorf("error %q does not name TEST_REDIS_URL", err)
+	}
+	if !strings.Contains(err.Error(), "database 15") {
+		t.Errorf("error %q does not explain the required database number", err)
 	}
 }

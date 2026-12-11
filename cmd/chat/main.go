@@ -294,6 +294,11 @@ func (n *ChatNotifier) Notify(_ context.Context, toUserID string, text string) e
 	return nil
 }
 
+func (n *ChatNotifier) NotifyApproval(_ context.Context, toUserID, destination, code string) error {
+	n.messages = append(n.messages, fmt.Sprintf("[%s] %s", toUserID, conversation.ApprovalMessage(destination, code)))
+	return nil
+}
+
 func (n *ChatNotifier) Drain() []string {
 	msgs := n.messages
 	n.messages = nil

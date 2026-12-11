@@ -1585,6 +1585,40 @@ func TestApproval_ParentMessageDuringAwaitingApproval_StillWaiting(t *testing.T)
 	require.Equal(t, "idle", state)
 }
 
+// The approval request must carry the destination and code to the notifier so
+// the closed-window template can reproduce both. A preformatted sentence would
+// leave the template without parameters.
+func TestApproval_NotificationCarriesCodeAndInstructions(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testUser(t, pool, "+91980000001", map[string]string{"ghar": "Home"})
+	childID := testUser(t, pool, "+91980000002", map[string]string{})
+	_, err := pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
+	require.NoError(t, err)
+
+	notifier := &FakeNotifier{}
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 6, 30, 0, 0, time.UTC)}
+	safetyChecker := safety.NewChecker(store.NewStore(pool), clock, safety.DefaultConfig())
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, safetyChecker, notifier, clock)
+
+	_, err = engine.Handle(ctx, parentID, "ghar se IGI Airport Terminal 3")
+	require.NoError(t, err)
+
+	var code string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT short_code FROM approvals WHERE user_id = $1", parentID).Scan(&code))
+	require.NotEmpty(t, code)
+
+	require.Len(t, notifier.Approvals, 1)
+	approval := notifier.Approvals[0]
+	require.Equal(t, childID, approval.To)
+	require.Equal(t, "IGI Airport Terminal 3", approval.Destination)
+	require.Equal(t, code, approval.Code)
+	require.Contains(t, approval.Text, "Reply APPROVE "+code+" or DENY "+code)
+}
+
 func TestApproval_NotificationOnApprove(t *testing.T) {
 	pool := testPool(t)
 	cleanDB(t, pool)
@@ -1809,9 +1843,12 @@ func TestEngine_TranscriptCorrectionDoesNotTriggerRapidBookings(t *testing.T) {
 	childID := testChild(t, pool, "+919812345680", userID)
 
 	// Limits that do not themselves require approval.
+	// start == end means all hours. Do not use 0/0: loadLimits treats that as
+	// unset and substitutes the default 6-22 window, which makes the test fail
+	// when the suite runs after 22:00 IST.
 	_, err := pool.Exec(ctx, `INSERT INTO limits
 		(user_id, per_ride_cap_paise, daily_cap_paise, allowed_hours_start, allowed_hours_end)
-		VALUES ($1, 100000, 1000000, 0, 0)`, userID)
+		VALUES ($1, 100000, 1000000, 12, 12)`, userID)
 	require.NoError(t, err)
 
 	// The transcript had earlier rides in the same window. Current rapid
@@ -1876,9 +1913,11 @@ func testUserWithLanguage(t *testing.T, pool *pgxpool.Pool, phone, language stri
 
 func setPermissiveLimits(t *testing.T, pool *pgxpool.Pool, userID string) {
 	t.Helper()
+	// start == end means all hours. 0/0 is the unset sentinel and would be
+	// replaced by the 6-22 default, making these tests depend on wall time.
 	_, err := pool.Exec(context.Background(), `INSERT INTO limits
 		(user_id, per_ride_cap_paise, daily_cap_paise, allowed_hours_start, allowed_hours_end)
-		VALUES ($1, 100000, 1000000, 0, 0)`, userID)
+		VALUES ($1, 100000, 1000000, 12, 12)`, userID)
 	require.NoError(t, err)
 }
 

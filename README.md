@@ -46,11 +46,10 @@ part-time).
   │  cmd/api                               │
   │   1. read RAW body                      │
   │   2. verify HMAC-SHA256 signature      │
-  │   3. dedupe on wamid (MarkSeen)        │  ← idempotency
-  │   4. enqueue to Redis                   │
-  │   5. return 200 immediately            │
+  │   3. insert wamid + outbox (one tx)    │  ← idempotency
+  │   4. return 200 immediately            │
   └─────────────────────────────────────────┘
-        │  asynq job
+        │  relay publishes the outbox row
         ▼
   ┌─────────────────────────────────────────┐
   │  cmd/worker                            │
@@ -174,6 +173,11 @@ before the server begins listening.
 | `WHATSAPP_VERIFY_TOKEN` | prod only | | Webhook verification token |
 | `WHATSAPP_APP_SECRET` | prod only | | Used for signature verification |
 | `WHATSAPP_PHONE_NUMBER_ID` | prod only | | Test number ID |
+| `WHATSAPP_APPROVAL_TEMPLATE_NAME` | prod only | | Approved approval-request template |
+| `WHATSAPP_NOTICE_TEMPLATE_NAME` | prod only | | Approved plain-notice template |
+| `WHATSAPP_TEMPLATE_LANGUAGE` | no | `hi` | Template language code |
+| `WHATSAPP_GRAPH_VERSION` | no | `v27.0` | Graph API version |
+| `WHATSAPP_SEND_TIMEOUT` | no | `10s` | One send attempt, including fallback |
 | `ANTHROPIC_API_KEY` | prod only | | Claude access |
 
 In `production` every credential is mandatory, the verify token must be at least
@@ -181,6 +185,21 @@ In `production` every credential is mandatory, the verify token must be at least
 boot otherwise. See [ADR-007](docs/decisions.md).
 
 `.env` is gitignored. Never commit a secret.
+
+### WhatsApp templates
+
+The 24-hour customer service window only permits free-form replies. When Meta
+rejects a reply with error 131047, the notifier sends one of two approved
+utility templates in `WHATSAPP_TEMPLATE_LANGUAGE`. Create both in WhatsApp
+Manager and use the exact names and bodies below.
+
+| Variable | Suggested name | Body | Positional parameters |
+| --- | --- | --- | --- |
+| `WHATSAPP_APPROVAL_TEMPLATE_NAME` | `sahayak_approval_request` | `Sahayak approval needed: ride to {{1}}. Reply APPROVE {{2}} or DENY {{3}}. This request expires in 15 minutes.` | destination, code, code |
+| `WHATSAPP_NOTICE_TEMPLATE_NAME` | `sahayak_notice` | `Sahayak update: {{1}}` | notice text |
+
+The code is passed twice so the template can show both `APPROVE` and `DENY`
+forms. Meta must approve both templates before the fallback can deliver.
 
 ---
 

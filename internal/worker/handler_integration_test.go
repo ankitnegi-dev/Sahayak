@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -154,11 +155,17 @@ func TestWorker_TransientFailureRetriesThenSuccess(t *testing.T) {
 	require.Error(t, err, "a transient failure must be returned so asynq retries")
 	require.Equal(t, 0, sender.count())
 	require.Equal(t, "retry", workerJobState(t, pool, jobs.MessageJobKey(task.MessageID)))
+	require.Equal(t, 1, count(t, pool,
+		"SELECT count(*) FROM worker_jobs WHERE job_key = $1 AND last_error IS NOT NULL",
+		jobs.MessageJobKey(task.MessageID)), "a retry must record a diagnostic")
 
 	err = h.Process(context.Background(), task)
 	require.NoError(t, err)
 	require.Equal(t, 1, sender.count())
 	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey(task.MessageID)))
+	require.Equal(t, 0, count(t, pool,
+		"SELECT count(*) FROM worker_jobs WHERE job_key = $1 AND last_error IS NOT NULL",
+		jobs.MessageJobKey(task.MessageID)), "success must clear last_error")
 	require.Equal(t, int32(2), atomic.LoadInt32(&calls))
 }
 
@@ -241,6 +248,84 @@ func TestWorker_ConcurrentSameJobSendsOneReply(t *testing.T) {
 	require.Equal(t, 1, sender.count(), "only one reply may be sent")
 }
 
+func TestWorker_ConcurrentSameJobCreatesAtMostOneOrder(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := testutil.CreateUser(t, pool, "+919812345678", "parent")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', '123 Main St'), ($1, 'mandir', 'Temple Rd')",
+		userID)
+	require.NoError(t, err)
+
+	st := store.NewStore(pool)
+	engine := conversation.NewEngine(st, llm.FakeExtractor{}, &conversation.FakeBooker{},
+		&conversation.PermissiveSafety{}, &conversation.FakeNotifier{}, nil)
+
+	_, err = engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	require.NoError(t, err)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	processor := &blockingProcessor{
+		inner:   engine,
+		started: started,
+		release: release,
+		once:    &once,
+	}
+
+	sender := &fakeSender{}
+	h1 := worker.NewHandler(worker.Options{
+		Store:     st,
+		Processor: processor,
+		Resolver:  fakeResolver{"919812345678": userID},
+		Sender:    sender,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+	h2 := worker.NewHandler(worker.Options{
+		Store:     st,
+		Processor: processor,
+		Resolver:  fakeResolver{"919812345678": userID},
+		Sender:    sender,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+	task := textTask("wamid.CONCURRENTORDER1", "haan")
+
+	errs := make(chan error, 2)
+	go func() { errs <- h1.Process(ctx, task) }()
+	<-started
+	go func() { errs <- h2.Process(ctx, task) }()
+
+	// Let the second worker see the live claim and skip.
+	time.Sleep(80 * time.Millisecond)
+	close(release)
+
+	require.NoError(t, <-errs)
+	require.NoError(t, <-errs)
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM orders WHERE user_id = $1", userID),
+		"two concurrent deliveries must create at most one order")
+	require.Equal(t, 1, sender.count(), "two concurrent deliveries must send exactly one reply")
+}
+
+// blockingProcessor pauses the first caller inside the processor so a second
+// worker has time to attempt the same job while the first claim is live.
+type blockingProcessor struct {
+	inner   worker.Processor
+	started chan struct{}
+	release chan struct{}
+	once    *sync.Once
+}
+
+func (p *blockingProcessor) Handle(ctx context.Context, userID, text string) (conversation.Reply, error) {
+	p.once.Do(func() { close(p.started) })
+	<-p.release
+	return p.inner.Handle(ctx, userID, text)
+}
+
 func TestWorker_SameJobTwiceCreatesAtMostOneOrder(t *testing.T) {
 	pool := testutil.Postgres(t)
 	testutil.CleanDB(t, pool)
@@ -277,6 +362,54 @@ func TestWorker_SameJobTwiceCreatesAtMostOneOrder(t *testing.T) {
 
 	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM orders WHERE user_id = $1", userID))
 	require.Equal(t, 1, sender.count())
+}
+
+func TestWorker_RetryLastErrorRedactsMessageText(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	const text = "mere liye cab book karo"
+	const phone = "+919812345678"
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{}, fmt.Errorf("temporary failure for %q at %s", text, phone)
+	}}
+	h := newHandler(t, pool, processor, &fakeSender{})
+	task := textTask("wamid.REDACT_RETRY", text)
+
+	require.Error(t, h.Process(ctx, task))
+
+	var lastError string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT last_error FROM worker_jobs WHERE job_key = $1",
+		jobs.MessageJobKey(task.MessageID)).Scan(&lastError))
+	require.NotContains(t, lastError, text, "worker_jobs.last_error must not contain message text")
+	require.NotContains(t, lastError, "919812345678", "worker_jobs.last_error must not contain a phone number")
+	require.Contains(t, lastError, "[redacted]")
+}
+
+func TestWorker_DeadLetterLastErrorRedactsMessageText(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	const text = "mere liye cab book karo"
+	const phone = "+919812345678"
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{}, jobs.Permanent(fmt.Errorf("permanent failure for %q at %s", text, phone))
+	}}
+	h := newHandler(t, pool, processor, &fakeSender{})
+	task := textTask("wamid.REDACT_DEAD", text)
+
+	require.NoError(t, h.Process(ctx, task))
+
+	var lastError string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT last_error FROM worker_jobs WHERE job_key = $1",
+		jobs.MessageJobKey(task.MessageID)).Scan(&lastError))
+	require.NotContains(t, lastError, text, "worker_jobs.last_error must not contain message text")
+	require.NotContains(t, lastError, "919812345678", "worker_jobs.last_error must not contain a phone number")
+	require.Contains(t, lastError, "[redacted]")
 }
 
 func TestWorker_ApologyIsSentOnceAcrossDuplicateDeliveries(t *testing.T) {

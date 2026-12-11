@@ -136,7 +136,7 @@ func (r *Relay) DrainOnce(ctx context.Context) (DrainResult, error) {
 		if err := json.Unmarshal(row.Payload, &task); err != nil {
 			// A payload that cannot decode can never succeed. Dead-letter it
 			// with an audit row instead of retrying forever.
-			if markErr := r.markDead(ctx, row, fmt.Errorf("decode payload: %w", err)); markErr != nil {
+			if markErr := r.markDead(ctx, row, "", fmt.Errorf("decode payload: %w", err)); markErr != nil {
 				errs = append(errs, markErr)
 			} else {
 				result.Dead++
@@ -146,7 +146,7 @@ func (r *Relay) DrainOnce(ctx context.Context) (DrainResult, error) {
 
 		if err := r.Publisher.Publish(ctx, task); err != nil {
 			if int(row.Attempts) >= r.maxAttempts() {
-				if markErr := r.markDead(ctx, row, err); markErr != nil {
+				if markErr := r.markDead(ctx, row, task.Text, err); markErr != nil {
 					errs = append(errs, markErr)
 				} else {
 					result.Dead++
@@ -155,7 +155,7 @@ func (r *Relay) DrainOnce(ctx context.Context) (DrainResult, error) {
 			}
 
 			delay := jobs.RetryDelay(int(row.Attempts), r.baseBackoff(), r.maxBackoff())
-			if markErr := r.markRetry(ctx, row, now.Add(delay), err); markErr != nil {
+			if markErr := r.markRetry(ctx, row, task.Text, now.Add(delay), err); markErr != nil {
 				errs = append(errs, markErr)
 				continue
 			}
@@ -187,11 +187,11 @@ func (r *Relay) DrainOnce(ctx context.Context) (DrainResult, error) {
 	return result, errors.Join(errs...)
 }
 
-func (r *Relay) markRetry(ctx context.Context, row store.ClaimOutboxBatchRow, at time.Time, cause error) error {
+func (r *Relay) markRetry(ctx context.Context, row store.ClaimOutboxBatchRow, messageText string, at time.Time, cause error) error {
 	marked, err := r.Store.Queries().MarkOutboxRetry(ctx, store.MarkOutboxRetryParams{
 		ID:          row.ID,
 		AvailableAt: pgtype.Timestamptz{Time: at, Valid: true},
-		LastError:   pgtype.Text{String: truncateError(cause), Valid: true},
+		LastError:   pgtype.Text{String: jobs.SanitizeError(cause, messageText), Valid: true},
 	})
 	if err != nil {
 		return fmt.Errorf("outbox: mark retry %s: %w", row.DedupKey, err)
@@ -202,7 +202,8 @@ func (r *Relay) markRetry(ctx context.Context, row store.ClaimOutboxBatchRow, at
 	return nil
 }
 
-func (r *Relay) markDead(ctx context.Context, row store.ClaimOutboxBatchRow, cause error) error {
+func (r *Relay) markDead(ctx context.Context, row store.ClaimOutboxBatchRow, messageText string, cause error) error {
+	safeCause := jobs.SanitizeError(cause, messageText)
 	details, err := json.Marshal(map[string]any{
 		"task_type": row.TaskType,
 		"attempts":  row.Attempts,
@@ -214,7 +215,7 @@ func (r *Relay) markDead(ctx context.Context, row store.ClaimOutboxBatchRow, cau
 	err = r.Store.WithTx(ctx, func(q *store.Queries) error {
 		marked, err := q.MarkOutboxDead(ctx, store.MarkOutboxDeadParams{
 			ID:        row.ID,
-			LastError: pgtype.Text{String: truncateError(cause), Valid: true},
+			LastError: pgtype.Text{String: safeCause, Valid: true},
 		})
 		if err != nil {
 			return fmt.Errorf("outbox: mark dead %s: %w", row.DedupKey, err)
@@ -240,7 +241,7 @@ func (r *Relay) markDead(ctx context.Context, row store.ClaimOutboxBatchRow, cau
 	r.log().ErrorContext(ctx, "outbox: task dead-lettered",
 		"dedup_key", row.DedupKey,
 		"attempts", row.Attempts,
-		"error", truncateError(cause),
+		"error", safeCause,
 	)
 	return nil
 }
@@ -278,16 +279,4 @@ func (r *Relay) log() *slog.Logger {
 		return r.Log
 	}
 	return slog.Default()
-}
-
-func truncateError(err error) string {
-	if err == nil {
-		return ""
-	}
-	const maxLen = 500
-	s := err.Error()
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen]
 }
