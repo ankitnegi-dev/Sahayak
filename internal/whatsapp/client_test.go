@@ -33,7 +33,10 @@ func TestSendTextMessage_Success(t *testing.T) {
 
 	client, _ := newFakeGraph(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		gotAuth = r.URL.Query().Get("access_token")
+		gotAuth = r.Header.Get("Authorization")
+		if r.URL.Query().Get("access_token") != "" {
+			t.Error("access token must not be placed in the URL")
+		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		b, _ := json.Marshal(body)
@@ -50,8 +53,8 @@ func TestSendTextMessage_Success(t *testing.T) {
 	if gotPath != "/PHONE_NUMBER_ID/messages" {
 		t.Errorf("path = %q, want /PHONE_NUMBER_ID/messages", gotPath)
 	}
-	if gotAuth != "test-access-token" {
-		t.Errorf("access_token = %q", gotAuth)
+	if gotAuth != "Bearer test-access-token" {
+		t.Errorf("Authorization = %q, want Bearer header", gotAuth)
 	}
 
 	var sent struct {
@@ -73,6 +76,108 @@ func TestSendTextMessage_Success(t *testing.T) {
 	}
 	if sent.Text.Body != "namaste papa" {
 		t.Errorf("text.body = %q", sent.Text.Body)
+	}
+}
+
+func TestSendTemplateMessage_Success(t *testing.T) {
+	var gotBody map[string]any
+
+	client, _ := newFakeGraph(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-access-token" {
+			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"messages":[{"id":"wamid.TPL1"}]}`))
+	})
+
+	err := client.SendTemplateMessage(context.Background(), "+919812345678",
+		"sahayak_service_update", "hi", []string{"Approval needed: code 123456"})
+	if err != nil {
+		t.Fatalf("SendTemplateMessage() error = %v", err)
+	}
+
+	if gotBody["type"] != "template" {
+		t.Errorf("type = %v, want template", gotBody["type"])
+	}
+	tmpl, ok := gotBody["template"].(map[string]any)
+	if !ok {
+		t.Fatalf("template = %T, want object", gotBody["template"])
+	}
+	if tmpl["name"] != "sahayak_service_update" {
+		t.Errorf("template.name = %v", tmpl["name"])
+	}
+	lang, ok := tmpl["language"].(map[string]any)
+	if !ok {
+		t.Fatalf("language = %T, want object", tmpl["language"])
+	}
+	if lang["code"] != "hi" {
+		t.Errorf("language.code = %v", lang["code"])
+	}
+	components, ok := tmpl["components"].([]any)
+	if !ok || len(components) == 0 {
+		t.Fatalf("components = %T, want a non-empty array", tmpl["components"])
+	}
+	body, ok := components[0].(map[string]any)
+	if !ok {
+		t.Fatalf("component = %T, want object", components[0])
+	}
+	params, ok := body["parameters"].([]any)
+	if !ok || len(params) == 0 {
+		t.Fatalf("parameters = %T, want a non-empty array", body["parameters"])
+	}
+	param, ok := params[0].(map[string]any)
+	if !ok {
+		t.Fatalf("parameter = %T, want object", params[0])
+	}
+	if param["text"] != "Approval needed: code 123456" {
+		t.Errorf("parameter text = %v", param["text"])
+	}
+}
+
+func TestSendTemplateMessage_RejectsEmptyInput(t *testing.T) {
+	client, _ := newFakeGraph(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("server was called with invalid input")
+	})
+
+	tests := []struct {
+		name     string
+		to       string
+		template string
+		language string
+	}{
+		{"empty recipient", "", "tpl", "hi"},
+		{"empty template", "919812345678", "", "hi"},
+		{"empty language", "919812345678", "tpl", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := client.SendTemplateMessage(context.Background(), tt.to, tt.template, tt.language, nil); err == nil {
+				t.Error("error = nil, want validation failure")
+			}
+		})
+	}
+}
+
+func TestSendTextMessage_MalformedSuccessBody(t *testing.T) {
+	client, _ := newFakeGraph(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html>proxy error</html>`))
+	})
+
+	err := client.SendTextMessage(context.Background(), "919812345678", "hi")
+	if err == nil {
+		t.Fatal("error = nil, want malformed response error")
+	}
+}
+
+func TestIsWindowClosed(t *testing.T) {
+	if !whatsapp.IsWindowClosed(&whatsapp.APIError{StatusCode: 400, Code: 131047}) {
+		t.Error("131047 must be reported as a closed customer service window")
+	}
+	if whatsapp.IsWindowClosed(&whatsapp.APIError{StatusCode: 429, Code: 130429}) {
+		t.Error("a throttling error must not be reported as a closed window")
+	}
+	if whatsapp.IsWindowClosed(errors.New("network")) {
+		t.Error("an unrelated error must not be reported as a closed window")
 	}
 }
 

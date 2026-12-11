@@ -1022,3 +1022,57 @@ are the duplicate boundary. The API no longer needs a dedup interface or a
 publisher, and `cmd/api` cannot mount the webhook without Postgres. The old
 dedup tests were removed with the protocol; the outbox integration tests
 replace them, including the failed-publish and rollback cases.
+
+---
+
+## ADR-048: Approved template fallback for the 24-hour window
+
+**Status:** Accepted
+
+**Context:** Meta only permits free-form service messages inside a 24-hour
+customer service window that opens when the user last messaged the business.
+Approval requests are business-initiated: a child may not have messaged the
+bot recently, so a text message can be rejected with error code 131047. The
+notification is what makes an approval possible, so silently dropping it
+leaves the parent waiting for a decision that cannot arrive.
+
+**Decision:**
+
+1. `notify.Notifier` sends the conversation notification as a text message
+   through `POST /<phone-number-id>/messages` with the access token in the
+   `Authorization: Bearer` header. The token is never placed in the URL,
+   logged, or written to an audit row.
+
+2. When Meta rejects the text with error code 131047, the notifier writes a
+   `notification_window_closed` audit row containing only the error code and
+   sends the configured approved template. The template is configured by
+   `WHATSAPP_TEMPLATE_NAME` and `WHATSAPP_TEMPLATE_LANGUAGE`; it must have one
+   positional body parameter. The original notification text fills that
+   parameter. A successful fallback writes `notification_template_sent`.
+
+3. A fallback failure writes `notification_template_failed` and returns
+   `conversation.ErrRecipientUnreachable`. The engine then voids the pending
+   approval, returns the conversation to idle and tells the parent that the
+   family could not be reached. Waiting longer cannot help because the child
+   never received the request.
+
+4. Only 131047 triggers a fallback. Throttling (130429), timeouts and
+   malformed responses return an error after one attempt. The notifier does
+   not retry internally; the worker's job guard and asynq retry policy own
+   retries.
+
+5. Production configuration requires the access token, phone number ID,
+   template name and template language. `notify.New` independently rejects a
+   missing sender, template name or language so a misconfigured worker fails
+   at startup rather than at the first approval.
+
+6. Audit details and logs contain the user ID, a masked phone number, error
+   codes and the template name. They never contain message text, the full
+   phone number, the access token or the app secret.
+
+**Consequences:** A child outside the 24-hour window can still receive an
+approval request through the approved utility template. A parent is never left
+in a dead approval state when both delivery paths fail. The template content is
+an operational asset: if it is missing, unapproved or has a different parameter
+count, the fallback fails loudly in the audit log and the parent is told to try
+again later.

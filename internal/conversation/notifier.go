@@ -1,9 +1,17 @@
 package conversation
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
-// Notifier sends a message to a user. Real implementations (WhatsApp) arrive
-// later. The fake records messages for tests.
+// ErrRecipientUnreachable means neither a free-form message nor the configured
+// template could be delivered. The engine treats it as a permanent condition
+// for the current request: waiting for an approval that cannot arrive would
+// leave the parent stuck.
+var ErrRecipientUnreachable = errors.New("conversation: recipient unreachable")
+
+// Notifier sends a message to a user.
 type Notifier interface {
 	Notify(ctx context.Context, toUserID string, text string) error
 }

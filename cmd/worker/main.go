@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -21,8 +22,10 @@ import (
 	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/logger"
+	"github.com/ankitnegi-dev/Sahayak/internal/notify"
 	"github.com/ankitnegi-dev/Sahayak/internal/outbox"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
+	"github.com/ankitnegi-dev/Sahayak/internal/whatsapp"
 	"github.com/ankitnegi-dev/Sahayak/internal/worker"
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -79,17 +82,47 @@ func run() error {
 	publisher := jobs.NewAsynqPublisher(client, worker.DefaultMaxRetry)
 	relay := outbox.NewRelay(st, publisher, log)
 
+	var notifier conversation.Notifier = &conversation.FakeNotifier{}
+	var sender worker.Sender = logSender{log: log}
+
+	if cfg.Secrets.WhatsAppAccessToken != "" && cfg.Secrets.WhatsAppPhoneID != "" {
+		client := whatsapp.NewClient(
+			cfg.Secrets.WhatsAppPhoneID,
+			cfg.Secrets.WhatsAppAccessToken,
+			whatsapp.WithGraphVersion(cfg.WhatsApp.GraphVersion),
+			whatsapp.WithHTTPClient(&http.Client{Timeout: cfg.WhatsApp.SendTimeout}),
+		)
+		sender = apiSender{client: client}
+
+		if cfg.WhatsApp.TemplateName != "" {
+			n, err := notify.New(client, &notify.StoreDirectory{Store: st}, notify.Options{
+				TemplateName:     cfg.WhatsApp.TemplateName,
+				TemplateLanguage: cfg.WhatsApp.TemplateLanguage,
+				Timeout:          cfg.WhatsApp.SendTimeout,
+				Log:              log,
+			})
+			if err != nil {
+				return fmt.Errorf("configure notifier: %w", err)
+			}
+			notifier = n
+		} else {
+			log.Warn("notifier: WHATSAPP_TEMPLATE_NAME is empty, approval notifications are disabled")
+		}
+	} else {
+		log.Warn("WhatsApp sender not configured, replies are logged but not delivered")
+	}
+
 	engine := app.NewEngine(app.EngineDeps{
 		Config:   cfg,
 		Store:    st,
-		Notifier: &conversation.FakeNotifier{},
+		Notifier: notifier,
 	})
 
 	handler := worker.NewHandler(worker.Options{
 		Store:     st,
 		Processor: engine,
 		Resolver:  app.NewPhoneResolver(st),
-		Sender:    logSender{log: log},
+		Sender:    sender,
 		Log:       log,
 	})
 
@@ -132,9 +165,20 @@ func run() error {
 	return nil
 }
 
-// logSender is the Phase 7a step 1 placeholder. Step 2 replaces it with the
-// WhatsApp Cloud API sender. Until then it records that a reply was produced
-// without logging the text or the full phone number.
+// apiSender delivers a direct reply through the Cloud API. Direct replies are
+// always inside the customer service window because they answer a message the
+// parent just sent.
+type apiSender struct {
+	client *whatsapp.Client
+}
+
+func (s apiSender) SendText(ctx context.Context, to, text string) error {
+	return s.client.SendTextMessage(ctx, to, text)
+}
+
+// logSender is the development fallback when no WhatsApp credentials are
+// configured. It records that a reply was produced without logging the text or
+// the full phone number.
 type logSender struct {
 	log *slog.Logger
 }

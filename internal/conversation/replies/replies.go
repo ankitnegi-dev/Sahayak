@@ -161,6 +161,16 @@ func RenderSafetyDeny(lang Language, reason string) string {
 	}
 }
 
+// RenderFamilyUnreachable tells the parent that the family member who must
+// approve could not be reached. The request is cancelled rather than left
+// waiting for an answer that cannot arrive.
+func RenderFamilyUnreachable(lang Language) string {
+	if lang == LangEnglish {
+		return "I could not reach your family for approval. The request has been cancelled. Please try again later."
+	}
+	return "Aapke family se approval ke liye sampark nahi ho paya. Request cancel kar di gayi hai. Thodi der baad phir try karein."
+}
+
 // RenderApprovalNeeded returns the "being checked" message.
 func RenderApprovalNeeded(lang Language) string {
 	if lang == LangEnglish {

@@ -8,13 +8,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 )
 
 // defaultBaseURL is the Graph API endpoint. Overridable in Client for tests.
-const defaultBaseURL = "https://graph.facebook.com/v21.0"
+//
+// v27.0 is the version shown in Meta's current send-message documentation
+// (checked 2026-12-10). The version is configurable so a future upgrade does
+// not require a code change.
+const defaultBaseURL = "https://graph.facebook.com/v27.0"
 
 // maxMediaBytes caps a downloaded audio file. WhatsApp voice notes are tiny,
 // so anything larger means something is wrong or hostile.
@@ -46,6 +49,16 @@ func WithHTTPClient(h *http.Client) ClientOption {
 	return func(c *Client) { c.http = h }
 }
 
+// WithGraphVersion points the client at a specific Graph API version.
+func WithGraphVersion(version string) ClientOption {
+	return func(c *Client) {
+		if version == "" {
+			return
+		}
+		c.baseURL = "https://graph.facebook.com/" + strings.TrimPrefix(version, "/")
+	}
+}
+
 // NewClient returns a Client for the given business phone number.
 func NewClient(phoneNumberID, accessToken string, opts ...ClientOption) *Client {
 	c := &Client{
@@ -68,6 +81,18 @@ type APIError struct {
 	Message    string
 	Subcode    int
 	UserTitle  string
+	Details    string
+}
+
+// IsWindowClosed reports whether Meta rejected a free-form message because the
+// 24-hour customer service window is closed.
+//
+// Meta documents error code 131047 for exactly this condition and recommends
+// sending a template message instead. Checking the code, not the HTTP status or
+// message text, follows Meta's own error-handling guidance.
+func IsWindowClosed(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Code == 131047
 }
 
 func (e *APIError) Error() string {
@@ -96,16 +121,18 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, body any,
 		reader = bytes.NewReader(buf)
 	}
 
-	endpoint := fmt.Sprintf("%s/%s?access_token=%s",
+	endpoint := fmt.Sprintf("%s/%s",
 		strings.TrimRight(c.baseURL, "/"),
 		strings.TrimLeft(path, "/"),
-		url.QueryEscape(c.accessToken),
 	)
 
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		return fmt.Errorf("whatsapp: build request: %w", err)
 	}
+	// Meta's reference requires the bearer token in the Authorization header.
+	// A query parameter would end up in access logs and proxy traces.
+	req.Header.Set("Authorization", "Bearer "+c.accessToken)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -156,6 +183,7 @@ func parseAPIError(statusCode int, raw []byte) error {
 		apiErr.Code = envelope.Error.Code
 		apiErr.Subcode = envelope.Error.Subcode
 		apiErr.UserTitle = envelope.Error.Data.Details
+		apiErr.Details = envelope.Error.Data.Details
 	} else {
 		apiErr.Message = strings.TrimSpace(string(raw))
 	}
@@ -166,6 +194,7 @@ func parseAPIError(statusCode int, raw []byte) error {
 // textMessageRequest is the body for sending a text reply.
 type textMessageRequest struct {
 	MessagingProduct string `json:"messaging_product"`
+	RecipientType    string `json:"recipient_type"`
 	To               string `json:"to"`
 	Type             string `json:"type"`
 	Text             struct {
@@ -173,10 +202,44 @@ type textMessageRequest struct {
 	} `json:"text"`
 }
 
+// templateRequest is the body for sending an approved template.
+type templateRequest struct {
+	MessagingProduct string `json:"messaging_product"`
+	RecipientType    string `json:"recipient_type"`
+	To               string `json:"to"`
+	Type             string `json:"type"`
+	Template         struct {
+		Name     string `json:"name"`
+		Language struct {
+			Code string `json:"code"`
+		} `json:"language"`
+		Components []templateComponent `json:"components,omitempty"`
+	} `json:"template"`
+}
+
+type templateComponent struct {
+	Type       string              `json:"type"`
+	Parameters []templateParameter `json:"parameters"`
+}
+
+type templateParameter struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// messageResponse is the only success shape the send endpoint returns.
+type messageResponse struct {
+	Messages []struct {
+		ID string `json:"id"`
+	} `json:"messages"`
+}
+
 // SendTextMessage replies to a parent with plain text.
 //
-// to is the parent's WhatsApp ID in international form without a leading plus,
-// for example "919812345678".
+// to is the parent's WhatsApp ID in international form with a country code.
+// A free-form message is only delivered while the 24-hour customer service
+// window is open; the caller must use SendTemplateMessage when Meta reports
+// error 131047.
 func (c *Client) SendTextMessage(ctx context.Context, to, body string) error {
 	if strings.TrimSpace(to) == "" {
 		return errors.New("whatsapp: recipient is required")
@@ -187,14 +250,61 @@ func (c *Client) SendTextMessage(ctx context.Context, to, body string) error {
 
 	req := textMessageRequest{
 		MessagingProduct: "whatsapp",
+		RecipientType:    "individual",
 		To:               to,
 		Type:             "text",
 	}
 	req.Text.Body = body
 
 	path := fmt.Sprintf("%s/messages", c.phoneNumberID)
-	if err := c.sendRequest(ctx, http.MethodPost, path, req, nil); err != nil {
-		return fmt.Errorf("send text to %s: %w", to, err)
+	var resp messageResponse
+	if err := c.sendRequest(ctx, http.MethodPost, path, req, &resp); err != nil {
+		// The recipient is deliberately omitted from the error: callers log
+		// errors and a phone number must never reach the logs.
+		return fmt.Errorf("whatsapp: send text: %w", err)
+	}
+	if len(resp.Messages) == 0 || resp.Messages[0].ID == "" {
+		return errors.New("whatsapp: send text: response contained no message id")
+	}
+	return nil
+}
+
+// SendTemplateMessage sends an approved template outside the customer service
+// window. bodyParams fill the template's positional body parameters.
+func (c *Client) SendTemplateMessage(ctx context.Context, to, name, language string, bodyParams []string) error {
+	if strings.TrimSpace(to) == "" {
+		return errors.New("whatsapp: recipient is required")
+	}
+	if strings.TrimSpace(name) == "" {
+		return errors.New("whatsapp: template name is required")
+	}
+	if strings.TrimSpace(language) == "" {
+		return errors.New("whatsapp: template language is required")
+	}
+
+	req := templateRequest{
+		MessagingProduct: "whatsapp",
+		RecipientType:    "individual",
+		To:               to,
+		Type:             "template",
+	}
+	req.Template.Name = name
+	req.Template.Language.Code = language
+	if len(bodyParams) > 0 {
+		params := make([]templateParameter, 0, len(bodyParams))
+		for _, p := range bodyParams {
+			params = append(params, templateParameter{Type: "text", Text: p})
+		}
+		req.Template.Components = []templateComponent{{Type: "body", Parameters: params}}
+	}
+
+	path := fmt.Sprintf("%s/messages", c.phoneNumberID)
+	var resp messageResponse
+	if err := c.sendRequest(ctx, http.MethodPost, path, req, &resp); err != nil {
+		return fmt.Errorf("whatsapp: send template: %w", err)
+	}
+	if len(resp.Messages) == 0 || resp.Messages[0].ID == "" {
+		return errors.New("whatsapp: send template: response contained no message id")
 	}
 	return nil
 }

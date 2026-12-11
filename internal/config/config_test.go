@@ -18,7 +18,8 @@ func clearEnv(t *testing.T) {
 		"DATABASE_URL", "DB_MAX_CONNS", "DB_MIN_CONNS",
 		"REDIS_ADDR", "REDIS_PASSWORD", "REDIS_DB",
 		"WHATSAPP_ACCESS_TOKEN", "WHATSAPP_VERIFY_TOKEN", "WHATSAPP_APP_SECRET",
-		"WHATSAPP_PHONE_NUMBER_ID", "ANTHROPIC_API_KEY",
+		"WHATSAPP_PHONE_NUMBER_ID", "WHATSAPP_TEMPLATE_NAME", "WHATSAPP_TEMPLATE_LANGUAGE",
+		"WHATSAPP_GRAPH_VERSION", "WHATSAPP_SEND_TIMEOUT", "ANTHROPIC_API_KEY",
 	} {
 		t.Setenv(k, "")
 	}
@@ -47,6 +48,15 @@ func TestLoad_Defaults(t *testing.T) {
 	}
 	if cfg.HTTP.ReadTimeout.String() != "10s" {
 		t.Errorf("HTTP.ReadTimeout = %v, want 10s", cfg.HTTP.ReadTimeout)
+	}
+	if cfg.WhatsApp.GraphVersion != "v27.0" {
+		t.Errorf("WhatsApp.GraphVersion = %q, want v27.0", cfg.WhatsApp.GraphVersion)
+	}
+	if cfg.WhatsApp.TemplateLanguage != "hi" {
+		t.Errorf("WhatsApp.TemplateLanguage = %q, want hi", cfg.WhatsApp.TemplateLanguage)
+	}
+	if cfg.WhatsApp.SendTimeout.String() != "10s" {
+		t.Errorf("WhatsApp.SendTimeout = %v, want 10s", cfg.WhatsApp.SendTimeout)
 	}
 	if cfg.IsProduction() {
 		t.Error("IsProduction() = true, want false")
@@ -130,6 +140,8 @@ func TestLoad_ProductionRequiresAllSecrets(t *testing.T) {
 		"WHATSAPP_VERIFY_TOKEN",
 		"WHATSAPP_APP_SECRET",
 		"WHATSAPP_PHONE_NUMBER_ID",
+		"WHATSAPP_TEMPLATE_NAME",
+		"WHATSAPP_TEMPLATE_LANGUAGE",
 		"ANTHROPIC_API_KEY",
 	} {
 		if !strings.Contains(err.Error(), want) {
@@ -188,5 +200,7 @@ func setProductionEnv(t *testing.T) {
 	t.Setenv("WHATSAPP_VERIFY_TOKEN", "a-sufficiently-long-verify-token")
 	t.Setenv("WHATSAPP_APP_SECRET", "appsecret")
 	t.Setenv("WHATSAPP_PHONE_NUMBER_ID", "1234567890")
+	t.Setenv("WHATSAPP_TEMPLATE_NAME", "sahayak_service_update")
+	t.Setenv("WHATSAPP_TEMPLATE_LANGUAGE", "hi")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
 }

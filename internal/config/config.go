@@ -21,9 +21,22 @@ type Config struct {
 	Env  string
 	HTTP HTTPConfig
 
-	DB      DBConfig
-	Redis   RedisConfig
-	Secrets Secrets
+	DB       DBConfig
+	Redis    RedisConfig
+	WhatsApp WhatsAppConfig
+	Secrets  Secrets
+}
+
+// WhatsAppConfig holds the non-secret Cloud API settings.
+//
+// The access token and app secret live in Secrets. These values are safe to
+// log and are validated for production because a wrong template name or
+// language would turn every out-of-window notification into a silent failure.
+type WhatsAppConfig struct {
+	GraphVersion     string
+	TemplateName     string
+	TemplateLanguage string
+	SendTimeout      time.Duration
 }
 
 // HTTPConfig configures the public webhook server.
@@ -87,6 +100,12 @@ func Load() (Config, error) {
 			Password: os.Getenv("REDIS_PASSWORD"),
 			DB:       getInt("REDIS_DB", 0),
 		},
+		WhatsApp: WhatsAppConfig{
+			GraphVersion:     getEnv("WHATSAPP_GRAPH_VERSION", "v27.0"),
+			TemplateName:     os.Getenv("WHATSAPP_TEMPLATE_NAME"),
+			TemplateLanguage: getEnv("WHATSAPP_TEMPLATE_LANGUAGE", "hi"),
+			SendTimeout:      getDuration("WHATSAPP_SEND_TIMEOUT", 10*time.Second),
+		},
 		Secrets: Secrets{
 			WhatsAppAccessToken: os.Getenv("WHATSAPP_ACCESS_TOKEN"),
 			WhatsAppVerifyToken: os.Getenv("WHATSAPP_VERIFY_TOKEN"),
@@ -142,6 +161,8 @@ func requiredVars(env string) []string {
 			"WHATSAPP_VERIFY_TOKEN",
 			"WHATSAPP_APP_SECRET",
 			"WHATSAPP_PHONE_NUMBER_ID",
+			"WHATSAPP_TEMPLATE_NAME",
+			"WHATSAPP_TEMPLATE_LANGUAGE",
 			"ANTHROPIC_API_KEY",
 		)
 	}

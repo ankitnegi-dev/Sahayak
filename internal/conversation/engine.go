@@ -941,7 +941,7 @@ func (e *Engine) evaluateBookingSafety(ctx context.Context, q *store.Queries, us
 
 		shortCode := newRequestID()[:6]
 		expiresAt := now.Add(15 * time.Minute)
-		if _, err := q.CreateApproval(ctx, store.CreateApprovalParams{
+		created, err := q.CreateApproval(ctx, store.CreateApprovalParams{
 			UserID:        pgtypeUUID(userID),
 			ChildID:       pgtypeUUID(childID),
 			OrderSnapshot: snapshot,
@@ -949,14 +949,33 @@ func (e *Engine) evaluateBookingSafety(ctx context.Context, q *store.Queries, us
 			ShortCode:     shortCode,
 			CreatedAt:     pgtype.Timestamptz{Time: now, Valid: true},
 			ExpiresAt:     pgtype.Timestamptz{Time: expiresAt, Valid: true},
-		}); err != nil {
+		})
+		if err != nil {
 			cc.RequestID = ""
 			return StateError, replies.RenderBookingFailed(lang), fmt.Errorf("create approval: %w", err)
 		}
 
 		if e.notifier != nil {
 			if notifyErr := e.notifier.Notify(ctx, childID, "Approval needed: "+decision.Reason+" (code: "+shortCode+")"); notifyErr != nil {
-				slog.Warn("notifier failed", "error", notifyErr)
+				// The approval cannot proceed without the child seeing it.
+				// Void it in this transaction and return the parent to idle
+				// instead of leaving a dead request open for 15 minutes.
+				if _, voidErr := q.VoidApproval(ctx, created.ID); voidErr != nil {
+					return StateError, replies.RenderBookingFailed(lang), fmt.Errorf("void unreachable approval: %w", voidErr)
+				}
+				if _, auditErr := q.AppendAudit(ctx, store.AppendAuditParams{
+					Actor:      userID,
+					Action:     "approval_notify_failed",
+					EntityType: pgtypeText("approval"),
+					EntityID:   pgtypeText(uuidToString(created.ID)),
+					Details:    []byte("{}"),
+				}); auditErr != nil {
+					return StateError, replies.RenderBookingFailed(lang), fmt.Errorf("append approval notify audit: %w", auditErr)
+				}
+				cc.RequestID = ""
+				// The parent is still present in this turn, so this reply is
+				// inside their own 24-hour window.
+				return StateIdle, replies.RenderFamilyUnreachable(lang), nil
 			}
 		}
 
