@@ -441,6 +441,85 @@ func TestWorker_ApologyIsSentOnceAcrossDuplicateDeliveries(t *testing.T) {
 	require.Equal(t, 1, sender.count(), "a duplicate apology delivery must not send twice")
 }
 
+func TestWorker_DefaultJobTimeoutIsShorterThanLease(t *testing.T) {
+	require.Less(t, worker.DefaultJobTimeout, worker.DefaultJobLease,
+		"the job deadline must fire before another worker may take the lease")
+}
+
+// TestWorker_JobDeadlineCancelsBeforeLeaseTakeover proves the handler applies a
+// context deadline shorter than the claim lease. Without the deadline, a slow
+// processor keeps the live claim until the lease expires, and a second worker
+// can take the same job while the first is still running.
+func TestWorker_JobDeadlineCancelsBeforeLeaseTakeover(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := testutil.CreateUser(t, pool, "+919812345678", "parent")
+	const lease = 2 * time.Second
+	const jobTimeout = 100 * time.Millisecond
+
+	started := make(chan struct{})
+	deadline := make(chan error, 1)
+	processor := &fakeProcessor{fn: func(pctx context.Context, _ string, _ string) (conversation.Reply, error) {
+		close(started)
+		select {
+		case <-pctx.Done():
+			deadline <- pctx.Err()
+			return conversation.Reply{}, pctx.Err()
+		case <-time.After(5 * time.Second):
+			err := errors.New("processor ran without a deadline")
+			deadline <- err
+			return conversation.Reply{}, err
+		}
+	}}
+	sender := &fakeSender{}
+	h1 := worker.NewHandler(worker.Options{
+		Store:      store.NewStore(pool),
+		Processor:  processor,
+		Resolver:   fakeResolver{"919812345678": userID},
+		Sender:     sender,
+		Log:        discardLogger(),
+		JobLease:   lease,
+		JobTimeout: jobTimeout,
+	})
+	secondProcessor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "second"}, nil
+	}}
+	h2 := worker.NewHandler(worker.Options{
+		Store:      store.NewStore(pool),
+		Processor:  secondProcessor,
+		Resolver:   fakeResolver{"919812345678": userID},
+		Sender:     sender,
+		Log:        discardLogger(),
+		JobLease:   lease,
+		JobTimeout: jobTimeout,
+	})
+	task := textTask("wamid.DEADLINE1", "hello")
+
+	firstErr := make(chan error, 1)
+	start := time.Now()
+	go func() { firstErr <- h1.Process(ctx, task) }()
+	<-started
+
+	// While the first handler is still running, a second worker must see the
+	// live claim and skip. The first handler then cancels at jobTimeout,
+	// well before the lease can be taken over.
+	require.NoError(t, h2.Process(ctx, task))
+	require.Error(t, <-firstErr)
+	elapsed := time.Since(start)
+	require.Less(t, elapsed, lease, "the handler must be cancelled before the lease expires")
+	require.Equal(t, context.DeadlineExceeded, <-deadline)
+	require.Equal(t, 0, secondProcessor.callCount(), "a live claim must not be taken over")
+	require.Equal(t, "retry", workerJobState(t, pool, jobs.MessageJobKey(task.MessageID)))
+	require.Equal(t, 0, sender.count())
+
+	// The timed-out job is retryable and the retry can now run normally.
+	require.NoError(t, h2.Process(ctx, task))
+	require.Equal(t, 1, secondProcessor.callCount())
+	require.Equal(t, 1, sender.count())
+}
+
 func TestWorker_DeadLetterAuditDoesNotContainMessageText(t *testing.T) {
 	pool := testutil.Postgres(t)
 	testutil.CleanDB(t, pool)

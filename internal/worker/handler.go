@@ -28,6 +28,20 @@ import (
 // patience.
 const DefaultJobLease = 2 * time.Minute
 
+// DefaultJobTimeout bounds one conversation turn. It is deliberately shorter
+// than DefaultJobLease so a slow handler is cancelled before its claim becomes
+// stale and another worker can take the same job.
+//
+// The Phase 7a voice-note budget is: media download 20s, ffmpeg 15s, ASR 30s
+// and engine 20s, for 85s total. That leaves 5s of margin under this deadline
+// and 35s under the lease.
+const DefaultJobTimeout = 90 * time.Second
+
+// cleanupTimeout bounds the bookkeeping writes (retry, complete, dead-letter)
+// after a cancelled job. The writes use context.WithoutCancel so an expired
+// job deadline cannot also discard the retry record.
+const cleanupTimeout = 5 * time.Second
+
 // apologyText is the one message a parent receives after a permanent failure.
 // It is deliberately generic: it never contains the original message, a place
 // name, or any other private content.
@@ -66,19 +80,25 @@ type Options struct {
 	// DefaultJobLease.
 	JobLease time.Duration
 
+	// JobTimeout bounds one conversation turn. Zero uses DefaultJobTimeout.
+	// It is always kept shorter than JobLease so a timed-out handler releases
+	// its work before another worker may take over the claim.
+	JobTimeout time.Duration
+
 	// Now is injectable for tests. Nil uses time.Now.
 	Now func() time.Time
 }
 
 // Handler processes inbound-message and apology jobs.
 type Handler struct {
-	store     *store.Store
-	processor Processor
-	resolver  Resolver
-	sender    Sender
-	logger    *slog.Logger
-	jobLease  time.Duration
-	now       func() time.Time
+	store      *store.Store
+	processor  Processor
+	resolver   Resolver
+	sender     Sender
+	logger     *slog.Logger
+	jobLease   time.Duration
+	jobTimeout time.Duration
+	now        func() time.Time
 }
 
 // NewHandler returns a Handler. The caller is responsible for the lifetime of
@@ -88,18 +108,26 @@ func NewHandler(opts Options) *Handler {
 	if lease <= 0 {
 		lease = DefaultJobLease
 	}
+	timeout := opts.JobTimeout
+	if timeout <= 0 {
+		timeout = DefaultJobTimeout
+	}
+	if timeout >= lease {
+		timeout = lease / 2
+	}
 	now := opts.Now
 	if now == nil {
 		now = time.Now
 	}
 	return &Handler{
-		store:     opts.Store,
-		processor: opts.Processor,
-		resolver:  opts.Resolver,
-		sender:    opts.Sender,
-		logger:    opts.Log,
-		jobLease:  lease,
-		now:       now,
+		store:      opts.Store,
+		processor:  opts.Processor,
+		resolver:   opts.Resolver,
+		sender:     opts.Sender,
+		logger:     opts.Log,
+		jobLease:   lease,
+		jobTimeout: timeout,
+		now:        now,
 	}
 }
 
@@ -127,35 +155,47 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 		return nil
 	}
 
-	userID, _, err := h.resolver.ResolveUser(ctx, task.From)
+	cleanupCtx, cleanupCancel := h.cleanupContext(ctx)
+	defer cleanupCancel()
+
+	jobCtx, jobCancel := context.WithTimeout(ctx, h.jobTimeout)
+	defer jobCancel()
+
+	userID, _, err := h.resolver.ResolveUser(jobCtx, task.From)
 	if err != nil {
 		// An unknown sender is not a transient condition. Step 3 replaces
 		// this permanent failure with a single polite reply, but the queue
 		// must never spin on a number that cannot be resolved.
-		return h.deadLetter(ctx, task, jobKey, fmt.Errorf("resolve sender: %w", err))
+		return h.deadLetter(cleanupCtx, task, jobKey, fmt.Errorf("resolve sender: %w", err))
 	}
 
-	reply, err := h.processor.Handle(ctx, userID, task.Text)
+	reply, err := h.processor.Handle(jobCtx, userID, task.Text)
+	if err == nil && jobCtx.Err() != nil {
+		err = jobCtx.Err()
+	}
 	if err != nil {
-		if jobs.IsPermanent(err) {
-			return h.deadLetter(ctx, task, jobKey, err)
+		if errors.Is(jobCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("worker: job exceeded %s deadline: %w", h.jobTimeout, err)
 		}
-		if retryErr := h.markRetry(ctx, jobKey, task.Text, err); retryErr != nil {
+		if jobs.IsPermanent(err) {
+			return h.deadLetter(cleanupCtx, task, jobKey, err)
+		}
+		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
 			return retryErr
 		}
 		return fmt.Errorf("worker: handle message: %w", err)
 	}
 
 	if reply.Text != "" {
-		if err := h.sender.SendText(ctx, task.From, reply.Text); err != nil {
-			if retryErr := h.markRetry(ctx, jobKey, task.Text, err); retryErr != nil {
+		if err := h.sender.SendText(jobCtx, task.From, reply.Text); err != nil {
+			if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
 				return retryErr
 			}
 			return fmt.Errorf("worker: send reply: %w", err)
 		}
 	}
 
-	if err := h.complete(ctx, jobKey); err != nil {
+	if err := h.complete(cleanupCtx, jobKey); err != nil {
 		return err
 	}
 	h.logInfo(ctx, "worker: message handled",
@@ -187,14 +227,20 @@ func (h *Handler) ProcessApology(ctx context.Context, task jobs.Task) error {
 		return nil
 	}
 
-	if err := h.sender.SendText(ctx, task.From, task.Text); err != nil {
-		if retryErr := h.markRetry(ctx, jobKey, task.Text, err); retryErr != nil {
+	cleanupCtx, cleanupCancel := h.cleanupContext(ctx)
+	defer cleanupCancel()
+
+	jobCtx, jobCancel := context.WithTimeout(ctx, h.jobTimeout)
+	defer jobCancel()
+
+	if err := h.sender.SendText(jobCtx, task.From, task.Text); err != nil {
+		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
 			return retryErr
 		}
 		return fmt.Errorf("worker: send apology: %w", err)
 	}
 
-	if err := h.complete(ctx, jobKey); err != nil {
+	if err := h.complete(cleanupCtx, jobKey); err != nil {
 		return err
 	}
 	h.logInfo(ctx, "worker: apology sent", "job_key", jobKey, "from", maskPhone(task.From))
@@ -234,6 +280,12 @@ func (h *Handler) claim(ctx context.Context, jobKey string) (bool, error) {
 		return false, fmt.Errorf("worker: claim job %s: %w", jobKey, err)
 	}
 	return true, nil
+}
+
+// cleanupContext carries the request values but not its cancellation, so the
+// worker can still record a retry or completion after the job deadline fires.
+func (h *Handler) cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 }
 
 func (h *Handler) markRetry(ctx context.Context, jobKey, messageText string, cause error) error {

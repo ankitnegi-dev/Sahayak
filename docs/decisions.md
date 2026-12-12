@@ -1213,3 +1213,18 @@ every redelivery would be skipped.
 claim is recovered after the lease, and the database guard still prevents two
 live workers from running the same job. The remaining duplicate-reply window is
 documented here rather than hidden.
+
+**Follow-up (Phase 7a review):** The lease is now paired with a handler
+deadline. `DefaultJobTimeout` is 90 seconds, always kept below `JobLease`, and
+the handler wraps the resolver, processor and sender in a child context with
+that deadline. A timed-out turn is cancelled before its claim becomes stale;
+retry and completion bookkeeping use `context.WithoutCancel` so the deadline
+cannot also lose the retry record.
+`TestWorker_JobDeadlineCancelsBeforeLeaseTakeover` proves a second worker cannot
+take the live claim and that the first turn is cancelled in about 100ms with a
+2s lease.
+
+The Phase 7a voice-note budget is 20s media download + 15s ffmpeg + 30s ASR +
+20s engine = 85s. That fits the 90s deadline with 5s spare and the 120s lease
+with 35s spare. A voice turn must enforce these per-step deadlines; the sum is
+not allowed to exceed `DefaultJobTimeout`.
