@@ -289,6 +289,68 @@ func TestNotifier_ApprovalWindowClosedCarriesCodeAndInstructions(t *testing.T) {
 	}
 }
 
+// The notice body must end with a fixed sentence, not a variable. A dangling
+// variable would render as an empty tail in WhatsApp Manager and reads badly.
+func TestNotifier_NoticeTemplateBodyEndsWithStaticHelpLine(t *testing.T) {
+	const want = "Sahayak update: {{1}}. Reply to this message if you need help."
+	require.Equal(t, want, notify.NoticeTemplateBody)
+	require.False(t, strings.HasSuffix(notify.NoticeTemplateBody, "}}"))
+	require.Equal(t, 1, strings.Count(notify.NoticeTemplateBody, "{{1}}"))
+	require.Equal(t, 0, strings.Count(notify.NoticeTemplateBody, "{{2}}"))
+}
+
+// Meta rejects template parameters that contain newlines, tabs or more than
+// four consecutive spaces. The notice template must receive one cleaned line.
+func TestNotifier_NoticeTemplateParameterIsSanitized(t *testing.T) {
+	n, rec, _ := newNotifier(t, func(r recordedRequest) (int, string) {
+		if r.Body["type"] == "text" {
+			return graphError(http.StatusBadRequest, 131047, "More than 24 hours have passed")
+		}
+		return templateOK(recordedRequest{})
+	})
+
+	msg := "  Booking\nconfirmed:\tyour ride   is on the way  "
+	require.NoError(t, n.Notify(context.Background(), "child-1", msg))
+	require.Equal(t, 2, rec.count())
+
+	params := templateParams(t, rec.at(1))
+	require.Equal(t, []string{"Booking confirmed: your ride is on the way"}, params)
+}
+
+// An address may arrive with a pasted newline or an unreasonable length. The
+// destination parameter is cleaned and truncated, while the approval code is
+// passed through in full.
+func TestNotifier_ApprovalTemplateSanitizesDestinationAndKeepsCode(t *testing.T) {
+	n, rec, _ := newNotifier(t, func(r recordedRequest) (int, string) {
+		if r.Body["type"] == "text" {
+			return graphError(http.StatusBadRequest, 131047, "More than 24 hours have passed")
+		}
+		return templateOK(recordedRequest{})
+	})
+
+	const code = "A1B2C3"
+	longDestination := strings.Repeat("Very Long Address ", 200)
+	destination := "IGI\nAirport\tTerminal   3\n" + longDestination
+
+	require.NoError(t, n.NotifyApproval(context.Background(), "child-1", destination, code))
+	require.Equal(t, 2, rec.count())
+
+	params := templateParams(t, rec.at(1))
+	require.Len(t, params, 3)
+	require.NotContains(t, params[0], "\n")
+	require.NotContains(t, params[0], "\t")
+	require.NotContains(t, params[0], "  ")
+	require.True(t, strings.HasPrefix(params[0], "IGI Airport Terminal 3 Very Long Address"),
+		"the destination must keep its words in order, separated by single spaces")
+	require.Equal(t, notify.MaxTemplateParameterLength, len([]rune(params[0])),
+		"the destination must be truncated to the documented parameter length")
+	require.Equal(t, []string{code, code}, params[1:],
+		"the approval code must never be truncated")
+
+	rendered := renderTemplate(notify.ApprovalTemplateBody, params)
+	require.Contains(t, rendered, "Reply APPROVE A1B2C3 or DENY A1B2C3")
+}
+
 func templateParams(t *testing.T, req recordedRequest) []string {
 	t.Helper()
 	template, ok := req.Body["template"].(map[string]any)

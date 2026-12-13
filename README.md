@@ -196,10 +196,20 @@ Manager and use the exact names and bodies below.
 | Variable | Suggested name | Body | Positional parameters |
 | --- | --- | --- | --- |
 | `WHATSAPP_APPROVAL_TEMPLATE_NAME` | `sahayak_approval_request` | `Sahayak approval needed: ride to {{1}}. Reply APPROVE {{2}} or DENY {{3}}. This request expires in 15 minutes.` | destination, code, code |
-| `WHATSAPP_NOTICE_TEMPLATE_NAME` | `sahayak_notice` | `Sahayak update: {{1}}` | notice text |
+| `WHATSAPP_NOTICE_TEMPLATE_NAME` | `sahayak_notice` | `Sahayak update: {{1}}. Reply to this message if you need help.` | notice text |
 
 The code is passed twice so the template can show both `APPROVE` and `DENY`
 forms. Meta must approve both templates before the fallback can deliver.
+
+Template parameters are cleaned before sending: every run of whitespace,
+including newlines and tabs, becomes one space, the ends are trimmed, and the
+value is truncated to 1024 characters. The approval code is sanitized but never
+truncated, because it must match the code in the child's reply. The 1024
+character body limit comes from Meta's
+[Components](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/components.md)
+page. The whitespace rule comes from the Cloud API rejection text `Param text
+cannot have new-line/tab characters or more than 4 consecutive spaces` (error
+code 100), which is not stated as prose on the current Components page.
 
 ---
 
