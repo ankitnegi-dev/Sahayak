@@ -20,6 +20,7 @@ import (
 	"github.com/ankitnegi-dev/Sahayak/internal/llm"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 	"github.com/ankitnegi-dev/Sahayak/internal/testutil"
+	"github.com/ankitnegi-dev/Sahayak/internal/voice"
 	"github.com/ankitnegi-dev/Sahayak/internal/worker"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -103,6 +104,41 @@ func (p *fakeProcessor) callCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.calls
+}
+
+type fakeVoice struct {
+	text  string
+	err   error
+	calls int
+}
+
+func (v *fakeVoice) Transcribe(context.Context, string, string) (string, error) {
+	v.calls++
+	if v.err != nil {
+		return "", v.err
+	}
+	return v.text, nil
+}
+
+type fakeVoiceFailures struct {
+	parents []string
+}
+
+func (f *fakeVoiceFailures) NotifyVoiceUnusable(_ context.Context, parentID string) error {
+	f.parents = append(f.parents, parentID)
+	return nil
+}
+
+func audioTask(messageID string) jobs.Task {
+	return jobs.Task{
+		Type:       jobs.TaskHandleInboundMessage,
+		MessageID:  messageID,
+		From:       "919812345678",
+		Kind:       "audio",
+		MediaID:    "MEDIA-" + messageID,
+		MimeType:   "audio/ogg; codecs=opus",
+		ReceivedAt: time.Now().UTC(),
+	}
 }
 
 func discardLogger() *slog.Logger {
@@ -738,6 +774,108 @@ func TestWorker_ChildMessageRoutesToApprovalHandler(t *testing.T) {
 	require.Equal(t, 2, sender.count())
 	require.Equal(t, "Reply APPROVE <code> or DENY <code>. Example: APPROVE A1B2C3", sender.lastText())
 	require.Equal(t, 0, processor.callCount())
+}
+
+// A voice note is transcribed and then follows the same engine path as typed
+// text. The engine never sees audio and the reply is sent once.
+func TestWorker_VoiceNoteTranscribesThenReachesEngine(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := testutil.CreateUser(t, pool, "+919812345678", "parent")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', '123 Main St'), ($1, 'mandir', 'Temple Rd')",
+		userID)
+	require.NoError(t, err)
+
+	transcriber := &fakeVoice{text: "ghar se mandir jaana hai"}
+	sender := &fakeSender{}
+	h := worker.NewHandler(worker.Options{
+		Store: store.NewStore(pool),
+		Processor: conversation.NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &conversation.FakeBooker{},
+			&conversation.PermissiveSafety{}, &conversation.FakeNotifier{}, nil),
+		Resolver: fakeResolver{"919812345678": userID},
+		Sender:   sender,
+		Voice:    transcriber,
+		Log:      discardLogger(),
+		JobLease: time.Minute,
+	})
+
+	require.NoError(t, h.Process(ctx, audioTask("wamid.VOICE1")))
+	require.Equal(t, 1, transcriber.calls)
+	require.Equal(t, 1, sender.count())
+	require.Contains(t, sender.lastText(), "Kya yeh sahi hai", "the engine must run on the transcript")
+	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.VOICE1")))
+}
+
+// Three unusable voice notes produce two repeat requests, then one family
+// notification. The engine is never called with a guessed transcript.
+func TestWorker_UnusableVoiceAsksTwiceThenNotifiesChild(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testutil.CreateUser(t, pool, "+919812345678", "parent")
+	childID := testutil.CreateUser(t, pool, "+919800000002", "child")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')",
+		childID, parentID)
+	require.NoError(t, err)
+
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "ENGINE REACHED"}, nil
+	}}
+	transcriber := &fakeVoice{err: fmt.Errorf("%w: low confidence", voice.ErrUnusable)}
+	failures := &fakeVoiceFailures{}
+	sender := &fakeSender{}
+	h := worker.NewHandler(worker.Options{
+		Store:         store.NewStore(pool),
+		Processor:     processor,
+		Resolver:      fakeResolver{"919812345678": parentID},
+		Sender:        sender,
+		Voice:         transcriber,
+		VoiceFailures: failures,
+		Log:           discardLogger(),
+		JobLease:      time.Minute,
+	})
+
+	require.NoError(t, h.Process(ctx, audioTask("wamid.VOICE_FAIL1")))
+	require.Equal(t, "Aawaz samajh nahi aayi. Kripya phir se voice note bhejein.", sender.lastText())
+	require.NoError(t, h.Process(ctx, audioTask("wamid.VOICE_FAIL2")))
+	require.Equal(t, "Aawaz samajh nahi aayi. Kripya phir se voice note bhejein.", sender.lastText())
+	require.NoError(t, h.Process(ctx, audioTask("wamid.VOICE_FAIL3")))
+	require.Contains(t, sender.lastText(), "3 baar samajh nahi paaye")
+	require.Equal(t, 3, sender.count())
+	require.Equal(t, 0, processor.callCount(), "a failed transcript must never reach the engine")
+	require.Equal(t, []string{parentID}, failures.parents)
+}
+
+func TestWorker_RejectedVoiceRepliesWithoutRetrying(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := testutil.CreateUser(t, pool, "+919812345678", "parent")
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "ENGINE REACHED"}, nil
+	}}
+	sender := &fakeSender{}
+	h := worker.NewHandler(worker.Options{
+		Store:     store.NewStore(pool),
+		Processor: processor,
+		Resolver:  fakeResolver{"919812345678": userID},
+		Sender:    sender,
+		Voice:     &fakeVoice{err: fmt.Errorf("%w: 121s too long", voice.ErrRejected)},
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+
+	require.NoError(t, h.Process(ctx, audioTask("wamid.VOICE_LONG")))
+	require.Equal(t, 1, sender.count())
+	require.Equal(t, 0, processor.callCount())
+	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.VOICE_LONG")))
+	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM voice_attempts"))
 }
 
 func TestWorker_DeadLetterAuditDoesNotContainMessageText(t *testing.T) {

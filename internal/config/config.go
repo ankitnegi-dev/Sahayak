@@ -24,7 +24,17 @@ type Config struct {
 	DB       DBConfig
 	Redis    RedisConfig
 	WhatsApp WhatsAppConfig
+	ASR      ASRConfig
 	Secrets  Secrets
+}
+
+// ASRConfig selects the speech-to-text provider and its non-secret tuning.
+type ASRConfig struct {
+	Provider      string
+	Language      string
+	MinConfidence float64
+	Keyterms      []string
+	FFmpegPath    string
 }
 
 // WhatsAppConfig holds the non-secret Cloud API settings.
@@ -75,6 +85,9 @@ type Secrets struct {
 	WhatsAppAppSecret   string
 	WhatsAppPhoneID     string
 	AnthropicAPIKey     string
+	SarvamAPIKey        string
+	OpenAIAPIKey        string
+	GoogleSTTAPIKey     string
 }
 
 // Load reads configuration from the process environment and validates it.
@@ -112,12 +125,22 @@ func Load() (Config, error) {
 			TemplateLanguage:     getEnv("WHATSAPP_TEMPLATE_LANGUAGE", "hi"),
 			SendTimeout:          getDuration("WHATSAPP_SEND_TIMEOUT", 10*time.Second),
 		},
+		ASR: ASRConfig{
+			Provider:      getEnv("ASR_PROVIDER", "sarvam"),
+			Language:      getEnv("ASR_LANGUAGE", "hi-IN"),
+			MinConfidence: getFloat("ASR_MIN_CONFIDENCE", 0.6),
+			Keyterms:      splitCSV(os.Getenv("ASR_KEYTERMS")),
+			FFmpegPath:    os.Getenv("FFMPEG_PATH"),
+		},
 		Secrets: Secrets{
 			WhatsAppAccessToken: os.Getenv("WHATSAPP_ACCESS_TOKEN"),
 			WhatsAppVerifyToken: os.Getenv("WHATSAPP_VERIFY_TOKEN"),
 			WhatsAppAppSecret:   os.Getenv("WHATSAPP_APP_SECRET"),
 			WhatsAppPhoneID:     os.Getenv("WHATSAPP_PHONE_NUMBER_ID"),
 			AnthropicAPIKey:     os.Getenv("ANTHROPIC_API_KEY"),
+			SarvamAPIKey:        os.Getenv("SARVAM_API_KEY"),
+			OpenAIAPIKey:        os.Getenv("OPENAI_API_KEY"),
+			GoogleSTTAPIKey:     os.Getenv("GOOGLE_STT_API_KEY"),
 		},
 	}
 
@@ -193,6 +216,29 @@ func getInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func getFloat(key string, fallback float64) float64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < 0 || f > 1 {
+		return fallback
+	}
+	return f
+}
+
+func splitCSV(value string) []string {
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func getDuration(key string, fallback time.Duration) time.Duration {

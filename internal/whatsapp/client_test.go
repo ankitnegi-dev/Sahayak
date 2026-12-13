@@ -328,6 +328,24 @@ func TestDownloadMedia_Success(t *testing.T) {
 	}
 }
 
+func TestDownloadMedia_RejectsOversize(t *testing.T) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chunk := make([]byte, 1<<20)
+		for i := 0; i < 26; i++ {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer cdn.Close()
+
+	client, _ := newFakeGraph(t, func(w http.ResponseWriter, r *http.Request) {})
+	_, err := client.DownloadMedia(context.Background(), cdn.URL)
+	if !errors.Is(err, whatsapp.ErrMediaTooLarge) {
+		t.Fatalf("error = %v, want ErrMediaTooLarge", err)
+	}
+}
+
 func TestDownloadMedia_HTTPError(t *testing.T) {
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)

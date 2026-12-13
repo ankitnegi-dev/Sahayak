@@ -306,6 +306,23 @@ or FakeExtractor.
 The database name must not contain "prod". The tool cleans up its test user
 on exit.
 
+## Voice notes
+
+A voice note is downloaded by media ID, converted in memory with ffmpeg and
+sent to the provider selected by `ASR_PROVIDER` (`sarvam`, `openai` or
+`google`). Audio is never written to disk and never stored in Postgres; the
+buffers are wiped after the call. Set `SARVAM_API_KEY`, `OPENAI_API_KEY` or
+`GOOGLE_STT_API_KEY` to match the provider, and `ASR_LANGUAGE=hi-IN` for
+Hinglish. `ASR_KEYTERMS` biases recognition toward saved place names.
+
+Limits are enforced before the provider call: 25 MiB download cap and two
+minutes of audio. A blank, noisy or low-confidence transcript is never guessed
+at. The parent is asked to repeat twice, and on the third unusable note the
+active child is notified and no booking is created. The per-step budgets are
+20s download, 15s ffmpeg and 30s ASR, inside the worker's 90s job deadline.
+
+---
+
 ## Safety layer
 
 Phase 6 adds a safety layer that blocks or escalates bookings before they

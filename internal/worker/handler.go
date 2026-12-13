@@ -19,6 +19,7 @@ import (
 	"github.com/ankitnegi-dev/Sahayak/internal/identity"
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
+	"github.com/ankitnegi-dev/Sahayak/internal/voice"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -69,6 +70,16 @@ const (
 	childFailedReply   = "This approval code is not valid or has expired. Nothing was changed."
 )
 
+const (
+	voiceRepeatReply   = "Aawaz samajh nahi aayi. Kripya phir se voice note bhejein."
+	voiceRejectedReply = "Voice note bahut lambi ya samajh nahi aane wali thi. Kripya chhoti voice note bhejein."
+	voiceGaveUpReply   = "Hum aapki awaaz 3 baar samajh nahi paaye. Humne aapke family member ko bata diya. Koi booking nahi hui."
+)
+
+// maxVoiceAttempts is the number of unusable voice notes after which the child
+// is notified instead of asking the parent to repeat again.
+const maxVoiceAttempts = 3
+
 // Processor is the conversation engine surface the handler needs.
 type Processor interface {
 	Handle(ctx context.Context, userID string, text string) (conversation.Reply, error)
@@ -104,14 +115,28 @@ type ApprovalDecider interface {
 	DecideApproval(ctx context.Context, actorUserID, code string, approve bool) (conversation.Approval, error)
 }
 
+// VoiceProcessor turns one voice note into text. The production implementation
+// downloads, converts and transcribes in memory and wipes the audio.
+type VoiceProcessor interface {
+	Transcribe(ctx context.Context, mediaID, mimeType string) (string, error)
+}
+
+// VoiceFailureNotifier tells the family when a parent's voice cannot be
+// understood after every retry.
+type VoiceFailureNotifier interface {
+	NotifyVoiceUnusable(ctx context.Context, parentID string) error
+}
+
 // Options configures a Handler.
 type Options struct {
-	Store     *store.Store
-	Processor Processor
-	Resolver  Resolver
-	Sender    Sender
-	Approvals ApprovalDecider
-	Log       *slog.Logger
+	Store         *store.Store
+	Processor     Processor
+	Resolver      Resolver
+	Sender        Sender
+	Approvals     ApprovalDecider
+	Voice         VoiceProcessor
+	VoiceFailures VoiceFailureNotifier
+	Log           *slog.Logger
 
 	// JobLease bounds how long a running claim is trusted. Zero uses
 	// DefaultJobLease.
@@ -128,15 +153,17 @@ type Options struct {
 
 // Handler processes inbound-message and apology jobs.
 type Handler struct {
-	store      *store.Store
-	processor  Processor
-	resolver   Resolver
-	sender     Sender
-	approvals  ApprovalDecider
-	logger     *slog.Logger
-	jobLease   time.Duration
-	jobTimeout time.Duration
-	now        func() time.Time
+	store         *store.Store
+	processor     Processor
+	resolver      Resolver
+	sender        Sender
+	approvals     ApprovalDecider
+	voice         VoiceProcessor
+	voiceFailures VoiceFailureNotifier
+	logger        *slog.Logger
+	jobLease      time.Duration
+	jobTimeout    time.Duration
+	now           func() time.Time
 }
 
 // NewHandler returns a Handler. The caller is responsible for the lifetime of
@@ -158,15 +185,17 @@ func NewHandler(opts Options) *Handler {
 		now = time.Now
 	}
 	return &Handler{
-		store:      opts.Store,
-		processor:  opts.Processor,
-		resolver:   opts.Resolver,
-		sender:     opts.Sender,
-		approvals:  opts.Approvals,
-		logger:     opts.Log,
-		jobLease:   lease,
-		jobTimeout: timeout,
-		now:        now,
+		store:         opts.Store,
+		processor:     opts.Processor,
+		resolver:      opts.Resolver,
+		sender:        opts.Sender,
+		approvals:     opts.Approvals,
+		voice:         opts.Voice,
+		voiceFailures: opts.VoiceFailures,
+		logger:        opts.Log,
+		jobLease:      lease,
+		jobTimeout:    timeout,
+		now:           now,
 	}
 }
 
@@ -223,7 +252,17 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 		return h.deadLetter(cleanupCtx, task, jobKey, fmt.Errorf("worker: unsupported role %q", role))
 	}
 
-	reply, err := h.processMessage(jobCtx, task, userID)
+	if task.Kind == "audio" {
+		return h.handleVoice(jobCtx, cleanupCtx, task, jobKey, userID)
+	}
+	return h.handleParentText(jobCtx, cleanupCtx, task, jobKey, userID, task.Text)
+}
+
+// handleParentText runs one parent turn, sends the reply and completes the job.
+// Voice notes reach this path with the transcript as text, so there is exactly
+// one place that talks to the engine and sends the answer.
+func (h *Handler) handleParentText(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, userID, text string) error {
+	reply, err := h.processMessage(jobCtx, task, userID, text)
 	if err == nil && jobCtx.Err() != nil {
 		err = jobCtx.Err()
 	}
@@ -234,7 +273,7 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 		if jobs.IsPermanent(err) {
 			return h.deadLetter(cleanupCtx, task, jobKey, err)
 		}
-		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
+		if retryErr := h.markRetry(cleanupCtx, jobKey, text, err); retryErr != nil {
 			return retryErr
 		}
 		return fmt.Errorf("worker: handle message: %w", err)
@@ -242,7 +281,7 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 
 	if reply.Text != "" {
 		if err := h.sender.SendText(jobCtx, task.From, reply.Text); err != nil {
-			if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
+			if retryErr := h.markRetry(cleanupCtx, jobKey, text, err); retryErr != nil {
 				return retryErr
 			}
 			return fmt.Errorf("worker: send reply: %w", err)
@@ -255,10 +294,91 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 	if err := h.complete(cleanupCtx, jobKey); err != nil {
 		return err
 	}
-	h.logInfo(ctx, "worker: message handled",
+	h.logInfo(jobCtx, "worker: message handled",
 		"job_key", jobKey,
 		"from", maskPhone(task.From),
 	)
+	return nil
+}
+
+// handleVoice transcribes a voice note and then treats its text exactly like a
+// typed parent message. Audio exists only inside the pipeline; nothing in this
+// function logs or stores it.
+func (h *Handler) handleVoice(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, userID string) error {
+	if h.voice == nil {
+		return h.deadLetter(cleanupCtx, task, jobKey, jobs.Permanent(errors.New("worker: voice pipeline is not configured")))
+	}
+
+	text, err := h.voice.Transcribe(jobCtx, task.MediaID, task.MimeType)
+	if err != nil {
+		switch {
+		case errors.Is(err, voice.ErrUnusable):
+			return h.handleUnusableVoice(jobCtx, cleanupCtx, task, jobKey, userID, err)
+		case errors.Is(err, voice.ErrRejected):
+			h.logInfo(jobCtx, "worker: voice note rejected", "job_key", jobKey, "from", maskPhone(task.From), "error", err)
+			return h.replyParentAndComplete(jobCtx, cleanupCtx, task, jobKey, voiceRejectedReply)
+		default:
+			if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
+				return retryErr
+			}
+			return fmt.Errorf("worker: transcribe voice: %w", err)
+		}
+	}
+
+	if err := h.resetVoiceAttempts(cleanupCtx, userID); err != nil {
+		return err
+	}
+	task.Kind = "text"
+	return h.handleParentText(jobCtx, cleanupCtx, task, jobKey, userID, text)
+}
+
+// handleUnusableVoice counts one failed attempt. The first two failures ask the
+// parent to repeat; the third notifies the active child and stops asking.
+func (h *Handler) handleUnusableVoice(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, userID string, cause error) error {
+	attempts, err := h.store.Queries().IncrementVoiceAttempts(jobCtx, store.IncrementVoiceAttemptsParams{
+		UserID:    store.PgtypeUUID(userID),
+		UpdatedAt: pgtype.Timestamptz{Time: h.now().UTC(), Valid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("worker: count voice attempt: %w", err)
+	}
+	h.logInfo(jobCtx, "worker: voice note unusable", "job_key", jobKey, "from", maskPhone(task.From), "attempt", attempts, "error", cause)
+
+	if attempts < maxVoiceAttempts {
+		return h.replyParentAndComplete(jobCtx, cleanupCtx, task, jobKey, voiceRepeatReply)
+	}
+
+	if h.voiceFailures != nil {
+		if notifyErr := h.voiceFailures.NotifyVoiceUnusable(jobCtx, userID); notifyErr != nil {
+			h.logError(jobCtx, "worker: notify child of unusable voice", "error", notifyErr)
+		}
+	}
+	return h.replyParentAndComplete(jobCtx, cleanupCtx, task, jobKey, voiceGaveUpReply)
+}
+
+// replyParentAndComplete sends one deterministic message and marks the job
+// complete. It is used when no engine turn exists to own the reply.
+func (h *Handler) replyParentAndComplete(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, text string) error {
+	if err := h.sender.SendText(jobCtx, task.From, text); err != nil {
+		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
+			return retryErr
+		}
+		return fmt.Errorf("worker: send voice reply: %w", err)
+	}
+	if err := h.complete(cleanupCtx, jobKey); err != nil {
+		return err
+	}
+	h.logInfo(jobCtx, "worker: voice turn finished", "job_key", jobKey, "from", maskPhone(task.From))
+	return nil
+}
+
+func (h *Handler) resetVoiceAttempts(ctx context.Context, userID string) error {
+	if err := h.store.Queries().ResetVoiceAttempts(ctx, store.ResetVoiceAttemptsParams{
+		UserID:    store.PgtypeUUID(userID),
+		UpdatedAt: pgtype.Timestamptz{Time: h.now().UTC(), Valid: true},
+	}); err != nil {
+		return fmt.Errorf("worker: reset voice attempts: %w", err)
+	}
 	return nil
 }
 
@@ -347,11 +467,11 @@ func (h *Handler) cleanupContext(ctx context.Context) (context.Context, context.
 
 // processMessage prefers the message-aware processor so the engine can record
 // its turn marker in the same transaction as the state change.
-func (h *Handler) processMessage(ctx context.Context, task jobs.Task, userID string) (conversation.Reply, error) {
+func (h *Handler) processMessage(ctx context.Context, task jobs.Task, userID, text string) (conversation.Reply, error) {
 	if processor, ok := h.processor.(MessageProcessor); ok {
-		return processor.HandleMessage(ctx, task.MessageID, userID, task.Text)
+		return processor.HandleMessage(ctx, task.MessageID, userID, text)
 	}
-	return h.processor.Handle(ctx, userID, task.Text)
+	return h.processor.Handle(ctx, userID, text)
 }
 
 func (h *Handler) lookupTurn(ctx context.Context, messageID string) (store.ConversationTurn, bool, error) {

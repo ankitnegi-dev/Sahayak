@@ -1265,3 +1265,48 @@ conversation engine.
 missing number cannot impersonate a family member, and an unknown sender cannot
 start a conversation or create an order. The rate limiter is deliberately
 simple and can be deleted when a number is seeded.
+
+## ADR-053: In-memory voice-note pipeline
+
+**Status:** Accepted
+
+**Context:** Step 4 must turn a WhatsApp voice note into text and feed the same
+conversation engine as a typed message. Audio is sensitive, the ASR provider is
+replaceable, and a long or hostile file must not pin a worker.
+
+**Decision:**
+
+1. The worker handles `kind=audio` through `internal/voice`. The pipeline asks
+   the Graph client for the media URL, downloads the bytes, and checks the MIME
+   type starts with `audio/`. Downloads are capped at 25 MiB. The client reads
+   one byte past the limit so an oversize response is rejected instead of
+   silently truncated.
+
+2. ffmpeg converts the bytes to linear 16-bit mono 16 kHz WAV using stdin and
+   stdout only. No temporary file is created. The converted duration is derived
+   from the PCM byte count; anything over two minutes is rejected before the
+   provider call.
+
+3. `ASR_PROVIDER` selects Sarvam, OpenAI Whisper or Google. `ASR_LANGUAGE`,
+   `ASR_KEYTERMS` and `ASR_MIN_CONFIDENCE` are passed through. A transcript must
+   satisfy `asr.Result.IsUsable`; blank, punctuation-only, low-confidence and
+   no-speech results are unusable.
+
+4. Every audio buffer is wiped with `asr.Audio.Wipe` in a defer, including
+   error paths. The transcript is the only value that leaves the pipeline, and
+   neither audio nor transcript is logged or written to the database.
+
+5. `voice_attempts` counts consecutive unusable notes per parent. Attempts one
+   and two ask the parent to repeat; attempt three calls
+   `Engine.NotifyVoiceUnusable`, which messages the active child, tells the
+   parent that the family has been informed, and does not book anything.
+   A usable transcript resets the counter.
+
+6. The step budgets are download 20s, ffmpeg 15s, ASR 30s and engine 20s. The
+   sum is 85s, inside the 90s `DefaultJobTimeout` from ADR-051, which is inside
+   the 120s lease.
+
+**Consequences:** Voice notes never touch disk and never enter the queue
+payload. A hostile file is rejected cheaply. The trade-off is that the ASR
+provider must be configured in production; development without a key logs a
+warning and leaves voice jobs unconfigured rather than pretending to transcribe.

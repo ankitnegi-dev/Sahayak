@@ -7,6 +7,20 @@ SET role = EXCLUDED.role,
     updated_at = now()
 RETURNING id, phone, role, language, created_at, updated_at;
 
+-- name: IncrementVoiceAttempts :one
+INSERT INTO voice_attempts (user_id, attempts, updated_at)
+VALUES ($1, 1, $2)
+ON CONFLICT (user_id) DO UPDATE
+SET attempts = voice_attempts.attempts + 1,
+    updated_at = EXCLUDED.updated_at
+RETURNING attempts;
+
+-- name: ResetVoiceAttempts :exec
+UPDATE voice_attempts
+SET attempts = 0,
+    updated_at = $2
+WHERE user_id = $1;
+
 -- name: ClaimUnknownSenderReply :one
 INSERT INTO unknown_senders (phone, last_replied_at)
 VALUES ($1, $2)

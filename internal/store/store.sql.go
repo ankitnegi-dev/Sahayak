@@ -698,6 +698,27 @@ func (q *Queries) GetWorkerJob(ctx context.Context, jobKey string) (WorkerJob, e
 	return i, err
 }
 
+const incrementVoiceAttempts = `-- name: IncrementVoiceAttempts :one
+INSERT INTO voice_attempts (user_id, attempts, updated_at)
+VALUES ($1, 1, $2)
+ON CONFLICT (user_id) DO UPDATE
+SET attempts = voice_attempts.attempts + 1,
+    updated_at = EXCLUDED.updated_at
+RETURNING attempts
+`
+
+type IncrementVoiceAttemptsParams struct {
+	UserID    pgtype.UUID        `db:"user_id" json:"user_id"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+}
+
+func (q *Queries) IncrementVoiceAttempts(ctx context.Context, arg IncrementVoiceAttemptsParams) (int32, error) {
+	row := q.db.QueryRow(ctx, incrementVoiceAttempts, arg.UserID, arg.UpdatedAt)
+	var attempts int32
+	err := row.Scan(&attempts)
+	return attempts, err
+}
+
 const insertConversationTurn = `-- name: InsertConversationTurn :execrows
 INSERT INTO conversation_turns (message_id, user_id)
 VALUES ($1, $2)
@@ -1081,6 +1102,23 @@ type ReleaseUnknownSenderReplyParams struct {
 
 func (q *Queries) ReleaseUnknownSenderReply(ctx context.Context, arg ReleaseUnknownSenderReplyParams) error {
 	_, err := q.db.Exec(ctx, releaseUnknownSenderReply, arg.Phone, arg.LastRepliedAt)
+	return err
+}
+
+const resetVoiceAttempts = `-- name: ResetVoiceAttempts :exec
+UPDATE voice_attempts
+SET attempts = 0,
+    updated_at = $2
+WHERE user_id = $1
+`
+
+type ResetVoiceAttemptsParams struct {
+	UserID    pgtype.UUID        `db:"user_id" json:"user_id"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+}
+
+func (q *Queries) ResetVoiceAttempts(ctx context.Context, arg ResetVoiceAttemptsParams) error {
+	_, err := q.db.Exec(ctx, resetVoiceAttempts, arg.UserID, arg.UpdatedAt)
 	return err
 }
 

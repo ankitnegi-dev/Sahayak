@@ -23,6 +23,11 @@ const defaultBaseURL = "https://graph.facebook.com/v27.0"
 // so anything larger means something is wrong or hostile.
 const maxMediaBytes = 25 << 20 // 25 MiB
 
+// ErrMediaTooLarge means the downloaded media exceeded maxMediaBytes. The
+// reader reads one byte past the limit so truncation is detectable instead of
+// silently handing a partial voice note to the transcriber.
+var ErrMediaTooLarge = errors.New("whatsapp: media exceeds size limit")
+
 // Client talks to the WhatsApp Cloud API.
 //
 // There is no official Go SDK for this API. It is a small JSON-over-HTTP
@@ -362,9 +367,12 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaURL string) ([]byte, er
 		return nil, &APIError{StatusCode: resp.StatusCode, Message: resp.Status}
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMediaBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMediaBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp: read media: %w", err)
+	}
+	if len(data) > maxMediaBytes {
+		return nil, fmt.Errorf("%w: limit %d bytes", ErrMediaTooLarge, maxMediaBytes)
 	}
 	return data, nil
 }

@@ -129,6 +129,12 @@ type User struct {
 	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
 }
 
+type VoiceAttempt struct {
+	UserID    pgtype.UUID        `db:"user_id" json:"user_id"`
+	Attempts  int32              `db:"attempts" json:"attempts"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+}
+
 type WorkerJob struct {
 	JobKey     string             `db:"job_key" json:"job_key"`
 	State      string             `db:"state" json:"state"`
