@@ -1,3 +1,25 @@
+-- name: UpsertUser :one
+INSERT INTO users (phone, role, language)
+VALUES ($1, $2, $3)
+ON CONFLICT (phone) DO UPDATE
+SET role = EXCLUDED.role,
+    language = EXCLUDED.language,
+    updated_at = now()
+RETURNING id, phone, role, language, created_at, updated_at;
+
+-- name: ClaimUnknownSenderReply :one
+INSERT INTO unknown_senders (phone, last_replied_at)
+VALUES ($1, $2)
+ON CONFLICT (phone) DO UPDATE
+SET last_replied_at = EXCLUDED.last_replied_at
+WHERE unknown_senders.last_replied_at <= $3
+RETURNING phone;
+
+-- name: ReleaseUnknownSenderReply :exec
+UPDATE unknown_senders
+SET last_replied_at = $2
+WHERE phone = $1;
+
 -- name: GetOrCreateUserByPhone :one
 INSERT INTO users (phone, role, language)
 VALUES ($1, $2, $3)

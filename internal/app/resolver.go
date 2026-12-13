@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ankitnegi-dev/Sahayak/internal/identity"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 	"github.com/jackc/pgx/v5"
 )
 
 // ErrUnknownSender means the verified WhatsApp number has no user row.
-var ErrUnknownSender = errors.New("app: unknown sender")
+var ErrUnknownSender = identity.ErrUnknownSender
 
 // PhoneResolver maps a WhatsApp number to a user.
 //

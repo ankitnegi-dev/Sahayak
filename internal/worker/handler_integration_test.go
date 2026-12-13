@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
+	"github.com/ankitnegi-dev/Sahayak/internal/identity"
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/llm"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
@@ -33,6 +34,19 @@ func (r fakeResolver) ResolveUser(_ context.Context, phone string) (string, stri
 		return "", "", errors.New("unknown sender")
 	}
 	return id, "parent", nil
+}
+
+type fakeRoleResolver struct {
+	userID string
+	role   string
+	err    error
+}
+
+func (r fakeRoleResolver) ResolveUser(context.Context, string) (string, string, error) {
+	if r.err != nil {
+		return "", "", r.err
+	}
+	return r.userID, r.role, nil
 }
 
 type fakeSender struct {
@@ -619,6 +633,111 @@ func TestWorker_RedeliveryAfterEngineCommitDoesNotRerunConversation(t *testing.T
 		messageID).Scan(&storedReply, &deliveredAt))
 	require.Equal(t, committedReply, storedReply)
 	require.True(t, deliveredAt.Valid, "the replayed reply must be marked delivered")
+}
+
+// An unknown number never reaches the engine and receives one polite reply per
+// window. The second message is recorded and completed silently.
+func TestWorker_UnknownSenderGetsOnePoliteReplyAndSkipsEngine(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	now := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "ENGINE REACHED"}, nil
+	}}
+	sender := &fakeSender{}
+	newHandler := func(clock time.Time) *worker.Handler {
+		return worker.NewHandler(worker.Options{
+			Store:     store.NewStore(pool),
+			Processor: processor,
+			Resolver:  fakeRoleResolver{err: identity.ErrUnknownSender},
+			Sender:    sender,
+			Log:       discardLogger(),
+			JobLease:  time.Minute,
+			Now:       func() time.Time { return clock },
+		})
+	}
+
+	h := newHandler(now)
+	require.NoError(t, h.Process(ctx, textTask("wamid.UNKNOWN1", "hello")))
+	require.Equal(t, 1, sender.count())
+	require.Equal(t, 0, processor.callCount(), "an unknown sender must never reach the engine")
+	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.UNKNOWN1")))
+
+	require.NoError(t, h.Process(ctx, textTask("wamid.UNKNOWN2", "hello again")))
+	require.Equal(t, 1, sender.count(), "the second message inside the window must be suppressed")
+	require.Equal(t, 0, processor.callCount())
+	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.UNKNOWN2")))
+
+	later := newHandler(now.Add(25 * time.Hour))
+	require.NoError(t, later.Process(ctx, textTask("wamid.UNKNOWN3", "hello after a day")))
+	require.Equal(t, 2, sender.count(), "a message after the window may receive one reply again")
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM unknown_senders"))
+}
+
+// A child message goes to the approval handler, not the conversation engine.
+// The actor is the verified sender, so a child linked to the parent can decide
+// the code and the parent receives the engine's notification.
+func TestWorker_ChildMessageRoutesToApprovalHandler(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testutil.CreateUser(t, pool, "+919800000001", "parent")
+	childID := testutil.CreateUser(t, pool, "+919800000002", "child")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')",
+		childID, parentID)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx,
+		"INSERT INTO conversations (user_id, state, context) VALUES ($1, 'awaiting_approval', $2)",
+		parentID, `{"pickup":"Home","drop":"Temple","request_id":"req-1"}`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx,
+		"INSERT INTO approvals (user_id, child_id, order_snapshot, reason, short_code, expires_at) "+
+			"VALUES ($1, $2, $3, 'safety', 'ABC123', now() + interval '15 minutes')",
+		parentID, childID, `{"pickup":"Home","drop":"Temple","request_id":"req-1"}`)
+	require.NoError(t, err)
+
+	notifier := &conversation.FakeNotifier{}
+	engine := conversation.NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &conversation.FakeBooker{},
+		&conversation.PermissiveSafety{}, notifier, nil)
+
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "ENGINE REACHED"}, nil
+	}}
+	sender := &fakeSender{}
+	h := worker.NewHandler(worker.Options{
+		Store:     store.NewStore(pool),
+		Processor: processor,
+		Resolver:  fakeRoleResolver{userID: childID, role: "child"},
+		Sender:    sender,
+		Approvals: engine,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+	task := textTask("wamid.CHILD1", "approve abc123")
+	task.From = "919800000002"
+
+	require.NoError(t, h.Process(ctx, task))
+	require.Equal(t, 0, processor.callCount(), "a child message must not run the conversation engine")
+	require.Equal(t, 1, sender.count())
+	require.Equal(t, "Approved. The parent will confirm the ride.", sender.lastText())
+
+	var status string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT status FROM approvals WHERE short_code = 'ABC123'").Scan(&status))
+	require.Equal(t, "approved", status)
+	require.NotEmpty(t, notifier.Messages, "the parent must be notified of the decision")
+	require.Equal(t, parentID, notifier.Messages[len(notifier.Messages)-1].To)
+
+	invalid := textTask("wamid.CHILD2", "kya main approve karun?")
+	invalid.From = "919800000002"
+	require.NoError(t, h.Process(ctx, invalid))
+	require.Equal(t, 2, sender.count())
+	require.Equal(t, "Reply APPROVE <code> or DENY <code>. Example: APPROVE A1B2C3", sender.lastText())
+	require.Equal(t, 0, processor.callCount())
 }
 
 func TestWorker_DeadLetterAuditDoesNotContainMessageText(t *testing.T) {

@@ -148,6 +148,24 @@ curl http://localhost:8080/healthz
 # {"status":"ok"}
 ```
 
+### Seed the demo family
+
+The worker only handles numbers that already exist in `users`. Create the
+parent, child, two saved places and the active family link from E.164 numbers:
+
+```bash
+export SEED_PARENT_PHONE="+919800000001"
+export SEED_CHILD_PHONE="+919800000002"
+export SEED_PICKUP_ADDRESS="12 Home Street"
+export SEED_DROP_ADDRESS="Temple Road"
+go run ./cmd/seed
+```
+
+`SEED_LANGUAGE`, `SEED_PICKUP_LABEL` and `SEED_DROP_LABEL` are optional. The
+command is idempotent and uses one transaction, so running it again changes the
+same rows. An unseeded number gets one polite reply per 24 hours and never
+reaches the conversation engine.
+
 ---
 
 ## Configuration

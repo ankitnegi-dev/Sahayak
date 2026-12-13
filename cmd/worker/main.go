@@ -99,6 +99,7 @@ func run() error {
 		Processor: engine,
 		Resolver:  app.NewPhoneResolver(st),
 		Sender:    sender,
+		Approvals: engine,
 		Log:       log,
 	})
 

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
+	"github.com/ankitnegi-dev/Sahayak/internal/identity"
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 	"github.com/jackc/pgx/v5"
@@ -52,6 +53,22 @@ const apologyText = "Sorry, kuch technical dikkat aa gayi. Thodi der baad phir m
 // against a future code path that forgets to.
 const pendingTurnReply = "Aapki request check ho rahi hai. Hum thodi der mein update denge."
 
+// unknownSenderReply is the only message a number with no user row receives.
+// It never mentions a name, a saved place, or whether any account exists.
+const unknownSenderReply = "Namaste. Yeh Sahayak ka number hai. Aapka number kisi family account se juda nahi hai. Kripya apne family member se sampark karein."
+
+// unknownSenderWindow is how long one unknown number is suppressed after the
+// one polite reply. The row is only a rate limiter and can be deleted when the
+// number is seeded.
+const unknownSenderWindow = 24 * time.Hour
+
+const (
+	childApprovedReply = "Approved. The parent will confirm the ride."
+	childDeniedReply   = "Denied. The parent has been told."
+	childInvalidReply  = "Reply APPROVE <code> or DENY <code>. Example: APPROVE A1B2C3"
+	childFailedReply   = "This approval code is not valid or has expired. Nothing was changed."
+)
+
 // Processor is the conversation engine surface the handler needs.
 type Processor interface {
 	Handle(ctx context.Context, userID string, text string) (conversation.Reply, error)
@@ -80,12 +97,20 @@ type Sender interface {
 	SendText(ctx context.Context, to string, text string) error
 }
 
+// ApprovalDecider is the conversation engine surface the worker needs for a
+// child's approval reply. The child's user ID always comes from the verified
+// sender phone, never from the message text.
+type ApprovalDecider interface {
+	DecideApproval(ctx context.Context, actorUserID, code string, approve bool) (conversation.Approval, error)
+}
+
 // Options configures a Handler.
 type Options struct {
 	Store     *store.Store
 	Processor Processor
 	Resolver  Resolver
 	Sender    Sender
+	Approvals ApprovalDecider
 	Log       *slog.Logger
 
 	// JobLease bounds how long a running claim is trusted. Zero uses
@@ -107,6 +132,7 @@ type Handler struct {
 	processor  Processor
 	resolver   Resolver
 	sender     Sender
+	approvals  ApprovalDecider
 	logger     *slog.Logger
 	jobLease   time.Duration
 	jobTimeout time.Duration
@@ -136,6 +162,7 @@ func NewHandler(opts Options) *Handler {
 		processor:  opts.Processor,
 		resolver:   opts.Resolver,
 		sender:     opts.Sender,
+		approvals:  opts.Approvals,
 		logger:     opts.Log,
 		jobLease:   lease,
 		jobTimeout: timeout,
@@ -181,12 +208,19 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 		return h.replayTurn(jobCtx, cleanupCtx, task, jobKey, turn)
 	}
 
-	userID, _, err := h.resolver.ResolveUser(jobCtx, task.From)
+	userID, role, err := h.resolver.ResolveUser(jobCtx, task.From)
 	if err != nil {
-		// An unknown sender is not a transient condition. Step 3 replaces
-		// this permanent failure with a single polite reply, but the queue
-		// must never spin on a number that cannot be resolved.
+		if errors.Is(err, identity.ErrUnknownSender) {
+			return h.handleUnknownSender(jobCtx, cleanupCtx, task, jobKey)
+		}
 		return h.deadLetter(cleanupCtx, task, jobKey, fmt.Errorf("resolve sender: %w", err))
+	}
+
+	if role == "child" {
+		return h.handleChildMessage(jobCtx, cleanupCtx, task, jobKey, userID)
+	}
+	if role != "parent" {
+		return h.deadLetter(cleanupCtx, task, jobKey, fmt.Errorf("worker: unsupported role %q", role))
 	}
 
 	reply, err := h.processMessage(jobCtx, task, userID)
@@ -360,6 +394,89 @@ func (h *Handler) replayTurn(jobCtx, cleanupCtx context.Context, task jobs.Task,
 		return err
 	}
 	h.logInfo(jobCtx, "worker: stored reply replayed", "job_key", jobKey, "from", maskPhone(task.From))
+	return nil
+}
+
+// handleUnknownSender sends at most one polite reply per number per window and
+// never calls the engine. The rate-limit claim is written before the send so
+// two simultaneous unknown messages cannot both produce a reply. A failed send
+// releases the claim so a retry is still able to deliver the one message.
+func (h *Handler) handleUnknownSender(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey string) error {
+	now := h.now().UTC()
+	_, err := h.store.Queries().ClaimUnknownSenderReply(jobCtx, store.ClaimUnknownSenderReplyParams{
+		Phone:           task.From,
+		LastRepliedAt:   pgtype.Timestamptz{Time: now, Valid: true},
+		LastRepliedAt_2: pgtype.Timestamptz{Time: now.Add(-unknownSenderWindow), Valid: true},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		if completeErr := h.complete(cleanupCtx, jobKey); completeErr != nil {
+			return completeErr
+		}
+		h.logInfo(jobCtx, "worker: unknown sender reply suppressed", "job_key", jobKey, "from", maskPhone(task.From))
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("worker: claim unknown sender reply: %w", err)
+	}
+
+	if sendErr := h.sender.SendText(jobCtx, task.From, unknownSenderReply); sendErr != nil {
+		if releaseErr := h.store.Queries().ReleaseUnknownSenderReply(cleanupCtx, store.ReleaseUnknownSenderReplyParams{
+			Phone:         task.From,
+			LastRepliedAt: pgtype.Timestamptz{Time: now.Add(-2 * unknownSenderWindow), Valid: true},
+		}); releaseErr != nil {
+			h.logError(cleanupCtx, "worker: release unknown sender claim", "error", releaseErr)
+		}
+		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, sendErr); retryErr != nil {
+			return retryErr
+		}
+		return fmt.Errorf("worker: send unknown sender reply: %w", sendErr)
+	}
+
+	if err := h.complete(cleanupCtx, jobKey); err != nil {
+		return err
+	}
+	h.logInfo(jobCtx, "worker: unknown sender replied once", "job_key", jobKey, "from", maskPhone(task.From))
+	return nil
+}
+
+// handleChildMessage routes a child to the approval handler. The actor comes
+// from the verified sender phone; the message only supplies the verb and code.
+func (h *Handler) handleChildMessage(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, userID string) error {
+	if h.approvals == nil {
+		return h.deadLetter(cleanupCtx, task, jobKey, errors.New("worker: approval handler is not configured"))
+	}
+
+	code, approve, ok := conversation.ParseApprovalCommand(task.Text)
+	if task.Kind != "text" || !ok {
+		return h.replyChild(jobCtx, cleanupCtx, task, jobKey, childInvalidReply)
+	}
+
+	if _, err := h.approvals.DecideApproval(jobCtx, userID, code, approve); err != nil {
+		h.logInfo(jobCtx, "worker: approval decision rejected", "job_key", jobKey, "from", maskPhone(task.From), "error", err)
+		return h.replyChild(jobCtx, cleanupCtx, task, jobKey, childFailedReply)
+	}
+
+	reply := childDeniedReply
+	if approve {
+		reply = childApprovedReply
+	}
+	return h.replyChild(jobCtx, cleanupCtx, task, jobKey, reply)
+}
+
+// replyChild sends one deterministic acknowledgement and completes the job. A
+// send failure is retried; the approval decision itself is already committed
+// and is never undone by a message failure.
+func (h *Handler) replyChild(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, text string) error {
+	if err := h.sender.SendText(jobCtx, task.From, text); err != nil {
+		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
+			return retryErr
+		}
+		return fmt.Errorf("worker: send child reply: %w", err)
+	}
+	if err := h.complete(cleanupCtx, jobKey); err != nil {
+		return err
+	}
+	h.logInfo(jobCtx, "worker: child message handled", "job_key", jobKey, "from", maskPhone(task.From))
 	return nil
 }
 

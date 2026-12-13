@@ -115,6 +115,11 @@ type SavedPlace struct {
 	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
 }
 
+type UnknownSender struct {
+	Phone         string             `db:"phone" json:"phone"`
+	LastRepliedAt pgtype.Timestamptz `db:"last_replied_at" json:"last_replied_at"`
+}
+
 type User struct {
 	ID        pgtype.UUID        `db:"id" json:"id"`
 	Phone     string             `db:"phone" json:"phone"`

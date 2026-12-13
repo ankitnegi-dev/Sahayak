@@ -1228,3 +1228,40 @@ The Phase 7a voice-note budget is 20s media download + 15s ffmpeg + 30s ASR +
 20s engine = 85s. That fits the 90s deadline with 5s spare and the 120s lease
 with 35s spare. A voice turn must enforce these per-step deadlines; the sum is
 not allowed to exceed `DefaultJobTimeout`.
+
+## ADR-052: Verified sender identity routing
+
+**Status:** Accepted
+
+**Context:** A webhook delivery carries a WhatsApp number, not a user ID. Before
+Phase 7a every message was treated as a parent message, so a child replying to
+an approval could never decide it and an unknown number could reach the
+conversation engine.
+
+**Decision:**
+
+1. `PhoneResolver` looks up the verified sender number in `users.phone` and
+   returns the user ID plus the stored role. The number comes from the signed
+   webhook payload; no user ID or role is ever read from message text.
+
+2. The worker routes by role. A `parent` goes to
+   `Engine.HandleMessage`. A `child` goes to the approval handler, which parses
+   only `APPROVE <code>` or `DENY <code>` and calls
+   `Engine.DecideApproval` with the child ID from the resolver. Any other child
+   text receives the command instructions and changes nothing.
+
+3. An unknown number gets one fixed polite reply per 24 hours and is never sent
+   to the engine. `unknown_senders` stores only the phone and the last reply
+   time; it is a rate limiter, not an identity. The claim is written before the
+   send and released if the send fails, so a transient WhatsApp failure does not
+   silently consume the one reply.
+
+4. `cmd/seed` creates the demo family from `SEED_PARENT_PHONE`,
+   `SEED_CHILD_PHONE` and the two place variables. Every write is an upsert and
+   the whole seed runs in one transaction, so running it twice leaves one
+   parent, one child, two places and one active link.
+
+**Consequences:** Identity comes only from the verified number. A wrong or
+missing number cannot impersonate a family member, and an unknown sender cannot
+start a conversation or create an order. The rate limiter is deliberately
+simple and can be deleted when a number is seeded.

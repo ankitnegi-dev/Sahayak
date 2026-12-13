@@ -105,6 +105,28 @@ func (q *Queries) ClaimOutboxBatch(ctx context.Context, arg ClaimOutboxBatchPara
 	return items, nil
 }
 
+const claimUnknownSenderReply = `-- name: ClaimUnknownSenderReply :one
+INSERT INTO unknown_senders (phone, last_replied_at)
+VALUES ($1, $2)
+ON CONFLICT (phone) DO UPDATE
+SET last_replied_at = EXCLUDED.last_replied_at
+WHERE unknown_senders.last_replied_at <= $3
+RETURNING phone
+`
+
+type ClaimUnknownSenderReplyParams struct {
+	Phone           string             `db:"phone" json:"phone"`
+	LastRepliedAt   pgtype.Timestamptz `db:"last_replied_at" json:"last_replied_at"`
+	LastRepliedAt_2 pgtype.Timestamptz `db:"last_replied_at_2" json:"last_replied_at_2"`
+}
+
+func (q *Queries) ClaimUnknownSenderReply(ctx context.Context, arg ClaimUnknownSenderReplyParams) (string, error) {
+	row := q.db.QueryRow(ctx, claimUnknownSenderReply, arg.Phone, arg.LastRepliedAt, arg.LastRepliedAt_2)
+	var phone string
+	err := row.Scan(&phone)
+	return phone, err
+}
+
 const claimWorkerJob = `-- name: ClaimWorkerJob :one
 INSERT INTO worker_jobs (job_key, state, started_at, attempts)
 VALUES ($1, 'running', $2, 1)
@@ -1046,6 +1068,22 @@ func (q *Queries) RecordBookingRequest(ctx context.Context, arg RecordBookingReq
 	return err
 }
 
+const releaseUnknownSenderReply = `-- name: ReleaseUnknownSenderReply :exec
+UPDATE unknown_senders
+SET last_replied_at = $2
+WHERE phone = $1
+`
+
+type ReleaseUnknownSenderReplyParams struct {
+	Phone         string             `db:"phone" json:"phone"`
+	LastRepliedAt pgtype.Timestamptz `db:"last_replied_at" json:"last_replied_at"`
+}
+
+func (q *Queries) ReleaseUnknownSenderReply(ctx context.Context, arg ReleaseUnknownSenderReplyParams) error {
+	_, err := q.db.Exec(ctx, releaseUnknownSenderReply, arg.Phone, arg.LastRepliedAt)
+	return err
+}
+
 const retryWorkerJob = `-- name: RetryWorkerJob :execrows
 UPDATE worker_jobs
 SET state = 'retry', last_error = $2, updated_at = $3
@@ -1280,6 +1318,36 @@ func (q *Queries) UpsertSavedPlace(ctx context.Context, arg UpsertSavedPlacePara
 		&i.Address,
 		&i.Lat,
 		&i.Lng,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const upsertUser = `-- name: UpsertUser :one
+INSERT INTO users (phone, role, language)
+VALUES ($1, $2, $3)
+ON CONFLICT (phone) DO UPDATE
+SET role = EXCLUDED.role,
+    language = EXCLUDED.language,
+    updated_at = now()
+RETURNING id, phone, role, language, created_at, updated_at
+`
+
+type UpsertUserParams struct {
+	Phone    string `db:"phone" json:"phone"`
+	Role     string `db:"role" json:"role"`
+	Language string `db:"language" json:"language"`
+}
+
+func (q *Queries) UpsertUser(ctx context.Context, arg UpsertUserParams) (User, error) {
+	row := q.db.QueryRow(ctx, upsertUser, arg.Phone, arg.Role, arg.Language)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Phone,
+		&i.Role,
+		&i.Language,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
