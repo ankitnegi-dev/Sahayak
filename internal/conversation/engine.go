@@ -78,8 +78,45 @@ func recordBookingRequest(ctx context.Context, q *store.Queries, userID, request
 	})
 }
 
+// errTurnAlreadyClaimed aborts a concurrent duplicate turn. The transaction is
+// rolled back and the caller reads the reply committed by the winner.
+var errTurnAlreadyClaimed = errors.New("conversation: turn already claimed")
+
 // Handle processes one user message and returns a reply.
+//
+// It has no message ID and therefore no replay marker. The worker uses
+// HandleMessage, which records the turn in the same transaction as the state
+// change.
 func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply, error) {
+	return e.handle(ctx, "", userID, text)
+}
+
+// HandleMessage processes one inbound WhatsApp message identified by messageID.
+//
+// The turn marker is inserted inside the state-change transaction. If the same
+// message ID is handled again after that transaction committed, the stored
+// reply is returned without running the extractor, safety check or booker.
+func (e *Engine) HandleMessage(ctx context.Context, messageID, userID, text string) (Reply, error) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return Reply{}, errors.New("conversation: message id is required")
+	}
+	return e.handle(ctx, messageID, userID, text)
+}
+
+func (e *Engine) handle(ctx context.Context, messageID, userID, text string) (Reply, error) {
+	if messageID != "" {
+		turn, err := e.store.Queries().GetConversationTurn(ctx, messageID)
+		switch {
+		case err == nil:
+			return Reply{Text: turn.ReplyText}, nil
+		case errors.Is(err, pgx.ErrNoRows):
+			// The first processing attempt has not committed yet.
+		default:
+			return Reply{}, fmt.Errorf("conversation: load turn: %w", err)
+		}
+	}
+
 	now := e.clock.Now()
 
 	// Phase 1: single transaction for state machine + place resolution + intent.
@@ -93,7 +130,47 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 	var needsBooking bool
 	var bookingDeepLink string
 
-	err := e.store.WithTx(ctx, func(q *store.Queries) error {
+	err := e.store.WithTx(ctx, func(q *store.Queries) (cbErr error) {
+		if messageID != "" {
+			rows, insertErr := q.InsertConversationTurn(ctx, store.InsertConversationTurnParams{
+				MessageID: messageID,
+				UserID:    pgtypeUUID(userID),
+			})
+			if insertErr != nil {
+				return fmt.Errorf("conversation: claim turn: %w", insertErr)
+			}
+			if rows == 0 {
+				return errTurnAlreadyClaimed
+			}
+			defer func() {
+				if cbErr != nil {
+					return
+				}
+				markerReply := reply.Text
+				if markerReply == "" {
+					markerReply = replyText
+				}
+				if markerReply == "" && needsBooking {
+					markerReply = replies.RenderBookingBeingChecked(lang)
+				}
+				if markerReply == "" {
+					cbErr = errors.New("conversation: turn has no reply")
+					return
+				}
+				rows, updateErr := q.SetConversationTurnReply(ctx, store.SetConversationTurnReplyParams{
+					MessageID: messageID,
+					ReplyText: markerReply,
+				})
+				if updateErr != nil {
+					cbErr = fmt.Errorf("conversation: store turn reply: %w", updateErr)
+					return
+				}
+				if rows != 1 {
+					cbErr = fmt.Errorf("conversation: store turn reply: %d rows", rows)
+				}
+			}()
+		}
+
 		// Load or create conversation.
 		convo, err := q.GetConversationForUpdate(ctx, pgtypeUUID(userID))
 		if err != nil {
@@ -692,6 +769,13 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 	})
 
 	if err != nil {
+		if errors.Is(err, errTurnAlreadyClaimed) {
+			turn, loadErr := e.store.Queries().GetConversationTurn(ctx, messageID)
+			if loadErr != nil {
+				return Reply{}, fmt.Errorf("conversation: load claimed turn: %w", loadErr)
+			}
+			return Reply{Text: turn.ReplyText}, nil
+		}
 		return Reply{}, err
 	}
 
@@ -859,6 +943,19 @@ func (e *Engine) Handle(ctx context.Context, userID string, text string) (Reply,
 
 	if reply.Text == "" {
 		reply.Text = replyText
+	}
+
+	if messageID != "" {
+		rows, err := e.store.Queries().SetConversationTurnReply(ctx, store.SetConversationTurnReplyParams{
+			MessageID: messageID,
+			ReplyText: reply.Text,
+		})
+		if err != nil {
+			return Reply{}, fmt.Errorf("conversation: store final turn reply: %w", err)
+		}
+		if rows != 1 {
+			return Reply{}, fmt.Errorf("conversation: store final turn reply: %d rows", rows)
+		}
 	}
 
 	return reply, nil

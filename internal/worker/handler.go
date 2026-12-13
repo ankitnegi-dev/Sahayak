@@ -47,9 +47,21 @@ const cleanupTimeout = 5 * time.Second
 // name, or any other private content.
 const apologyText = "Sorry, kuch technical dikkat aa gayi. Thodi der baad phir message karein."
 
+// pendingTurnReply is a defensive fallback for a turn row that committed with
+// an empty reply. The engine always stores a reply, so this only protects
+// against a future code path that forgets to.
+const pendingTurnReply = "Aapki request check ho rahi hai. Hum thodi der mein update denge."
+
 // Processor is the conversation engine surface the handler needs.
 type Processor interface {
 	Handle(ctx context.Context, userID string, text string) (conversation.Reply, error)
+}
+
+// MessageProcessor is implemented by a processor that can make a turn
+// idempotent by the WhatsApp message ID. The engine implements it; simple test
+// doubles may keep implementing only Processor.
+type MessageProcessor interface {
+	HandleMessage(ctx context.Context, messageID, userID, text string) (conversation.Reply, error)
 }
 
 // Resolver maps a verified WhatsApp sender number to a user.
@@ -161,6 +173,14 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 	jobCtx, jobCancel := context.WithTimeout(ctx, h.jobTimeout)
 	defer jobCancel()
 
+	turn, found, err := h.lookupTurn(jobCtx, task.MessageID)
+	if err != nil {
+		return err
+	}
+	if found {
+		return h.replayTurn(jobCtx, cleanupCtx, task, jobKey, turn)
+	}
+
 	userID, _, err := h.resolver.ResolveUser(jobCtx, task.From)
 	if err != nil {
 		// An unknown sender is not a transient condition. Step 3 replaces
@@ -169,7 +189,7 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 		return h.deadLetter(cleanupCtx, task, jobKey, fmt.Errorf("resolve sender: %w", err))
 	}
 
-	reply, err := h.processor.Handle(jobCtx, userID, task.Text)
+	reply, err := h.processMessage(jobCtx, task, userID)
 	if err == nil && jobCtx.Err() != nil {
 		err = jobCtx.Err()
 	}
@@ -192,6 +212,9 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 				return retryErr
 			}
 			return fmt.Errorf("worker: send reply: %w", err)
+		}
+		if err := h.markTurnDelivered(cleanupCtx, task.MessageID); err != nil {
+			return err
 		}
 	}
 
@@ -286,6 +309,72 @@ func (h *Handler) claim(ctx context.Context, jobKey string) (bool, error) {
 // worker can still record a retry or completion after the job deadline fires.
 func (h *Handler) cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+}
+
+// processMessage prefers the message-aware processor so the engine can record
+// its turn marker in the same transaction as the state change.
+func (h *Handler) processMessage(ctx context.Context, task jobs.Task, userID string) (conversation.Reply, error) {
+	if processor, ok := h.processor.(MessageProcessor); ok {
+		return processor.HandleMessage(ctx, task.MessageID, userID, task.Text)
+	}
+	return h.processor.Handle(ctx, userID, task.Text)
+}
+
+func (h *Handler) lookupTurn(ctx context.Context, messageID string) (store.ConversationTurn, bool, error) {
+	turn, err := h.store.Queries().GetConversationTurn(ctx, messageID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.ConversationTurn{}, false, nil
+	}
+	if err != nil {
+		return store.ConversationTurn{}, false, fmt.Errorf("worker: load turn %s: %w", messageID, err)
+	}
+	return turn, true, nil
+}
+
+// replayTurn sends the reply stored by a committed engine transaction. It never
+// calls the processor, so a crash after the commit cannot run the conversation
+// twice or create a second order.
+func (h *Handler) replayTurn(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey string, turn store.ConversationTurn) error {
+	if turn.DeliveredAt.Valid {
+		if err := h.complete(cleanupCtx, jobKey); err != nil {
+			return err
+		}
+		h.logInfo(jobCtx, "worker: delivered turn replayed", "job_key", jobKey, "from", maskPhone(task.From))
+		return nil
+	}
+
+	text := turn.ReplyText
+	if strings.TrimSpace(text) == "" {
+		text = pendingTurnReply
+	}
+	if err := h.sender.SendText(jobCtx, task.From, text); err != nil {
+		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
+			return retryErr
+		}
+		return fmt.Errorf("worker: send stored reply: %w", err)
+	}
+	if err := h.markTurnDelivered(cleanupCtx, task.MessageID); err != nil {
+		return err
+	}
+	if err := h.complete(cleanupCtx, jobKey); err != nil {
+		return err
+	}
+	h.logInfo(jobCtx, "worker: stored reply replayed", "job_key", jobKey, "from", maskPhone(task.From))
+	return nil
+}
+
+func (h *Handler) markTurnDelivered(ctx context.Context, messageID string) error {
+	if strings.TrimSpace(messageID) == "" {
+		return nil
+	}
+	_, err := h.store.Queries().MarkConversationTurnDelivered(ctx, store.MarkConversationTurnDeliveredParams{
+		MessageID:   messageID,
+		DeliveredAt: pgtype.Timestamptz{Time: h.now().UTC(), Valid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("worker: mark turn delivered %s: %w", messageID, err)
+	}
+	return nil
 }
 
 func (h *Handler) markRetry(ctx context.Context, jobKey, messageText string, cause error) error {

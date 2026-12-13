@@ -44,6 +44,14 @@ type Conversation struct {
 	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
 }
 
+type ConversationTurn struct {
+	MessageID   string             `db:"message_id" json:"message_id"`
+	UserID      pgtype.UUID        `db:"user_id" json:"user_id"`
+	ReplyText   string             `db:"reply_text" json:"reply_text"`
+	DeliveredAt pgtype.Timestamptz `db:"delivered_at" json:"delivered_at"`
+	CreatedAt   pgtype.Timestamptz `db:"created_at" json:"created_at"`
+}
+
 type FamilyLink struct {
 	ID        pgtype.UUID        `db:"id" json:"id"`
 	ChildID   pgtype.UUID        `db:"child_id" json:"child_id"`

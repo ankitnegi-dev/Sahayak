@@ -438,6 +438,25 @@ func (q *Queries) GetConversationForUpdate(ctx context.Context, userID pgtype.UU
 	return i, err
 }
 
+const getConversationTurn = `-- name: GetConversationTurn :one
+SELECT message_id, user_id, reply_text, delivered_at, created_at
+FROM conversation_turns
+WHERE message_id = $1
+`
+
+func (q *Queries) GetConversationTurn(ctx context.Context, messageID string) (ConversationTurn, error) {
+	row := q.db.QueryRow(ctx, getConversationTurn, messageID)
+	var i ConversationTurn
+	err := row.Scan(
+		&i.MessageID,
+		&i.UserID,
+		&i.ReplyText,
+		&i.DeliveredAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getLatestApprovalByUser = `-- name: GetLatestApprovalByUser :one
 SELECT id, user_id, child_id, order_snapshot, reason, status, short_code, created_at, expires_at, decided_at
 FROM approvals
@@ -655,6 +674,25 @@ func (q *Queries) GetWorkerJob(ctx context.Context, jobKey string) (WorkerJob, e
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const insertConversationTurn = `-- name: InsertConversationTurn :execrows
+INSERT INTO conversation_turns (message_id, user_id)
+VALUES ($1, $2)
+ON CONFLICT (message_id) DO NOTHING
+`
+
+type InsertConversationTurnParams struct {
+	MessageID string      `db:"message_id" json:"message_id"`
+	UserID    pgtype.UUID `db:"user_id" json:"user_id"`
+}
+
+func (q *Queries) InsertConversationTurn(ctx context.Context, arg InsertConversationTurnParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertConversationTurn, arg.MessageID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const insertOutboxTask = `-- name: InsertOutboxTask :execrows
@@ -898,6 +936,25 @@ func (q *Queries) ListSavedPlaces(ctx context.Context, userID pgtype.UUID) ([]Sa
 	return items, nil
 }
 
+const markConversationTurnDelivered = `-- name: MarkConversationTurnDelivered :execrows
+UPDATE conversation_turns
+SET delivered_at = $2
+WHERE message_id = $1 AND delivered_at IS NULL
+`
+
+type MarkConversationTurnDeliveredParams struct {
+	MessageID   string             `db:"message_id" json:"message_id"`
+	DeliveredAt pgtype.Timestamptz `db:"delivered_at" json:"delivered_at"`
+}
+
+func (q *Queries) MarkConversationTurnDelivered(ctx context.Context, arg MarkConversationTurnDeliveredParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markConversationTurnDelivered, arg.MessageID, arg.DeliveredAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const markMessageSeen = `-- name: MarkMessageSeen :execrows
 INSERT INTO processed_messages (wa_message_id)
 VALUES ($1)
@@ -1003,6 +1060,25 @@ type RetryWorkerJobParams struct {
 
 func (q *Queries) RetryWorkerJob(ctx context.Context, arg RetryWorkerJobParams) (int64, error) {
 	result, err := q.db.Exec(ctx, retryWorkerJob, arg.JobKey, arg.LastError, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setConversationTurnReply = `-- name: SetConversationTurnReply :execrows
+UPDATE conversation_turns
+SET reply_text = $2
+WHERE message_id = $1
+`
+
+type SetConversationTurnReplyParams struct {
+	MessageID string `db:"message_id" json:"message_id"`
+	ReplyText string `db:"reply_text" json:"reply_text"`
+}
+
+func (q *Queries) SetConversationTurnReply(ctx context.Context, arg SetConversationTurnReplyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setConversationTurnReply, arg.MessageID, arg.ReplyText)
 	if err != nil {
 		return 0, err
 	}

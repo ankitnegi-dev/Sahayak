@@ -63,8 +63,8 @@ func CleanDB(t *testing.T, pool *pgxpool.Pool) {
 
 	ctx := context.Background()
 	tables := []string{
-		"audit_log", "message_outbox", "worker_jobs", "approvals", "booking_requests",
-		"orders", "processed_messages", "conversations", "limits",
+		"audit_log", "conversation_turns", "message_outbox", "worker_jobs", "approvals",
+		"booking_requests", "orders", "processed_messages", "conversations", "limits",
 		"saved_places", "family_links", "users",
 	}
 	for _, table := range tables {

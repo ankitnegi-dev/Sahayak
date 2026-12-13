@@ -20,6 +20,7 @@ import (
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
 	"github.com/ankitnegi-dev/Sahayak/internal/testutil"
 	"github.com/ankitnegi-dev/Sahayak/internal/worker"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -60,6 +61,15 @@ func (s *fakeSender) setError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.err = err
+}
+
+func (s *fakeSender) lastText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.messages) == 0 {
+		return ""
+	}
+	return s.messages[len(s.messages)-1].Text
 }
 
 type fakeProcessor struct {
@@ -518,6 +528,97 @@ func TestWorker_JobDeadlineCancelsBeforeLeaseTakeover(t *testing.T) {
 	require.NoError(t, h2.Process(ctx, task))
 	require.Equal(t, 1, secondProcessor.callCount())
 	require.Equal(t, 1, sender.count())
+}
+
+// TestWorker_RedeliveryAfterEngineCommitDoesNotRerunConversation simulates a
+// worker that dies after the engine transaction committed but before the reply
+// was sent. The redelivery must send the stored reply, not run the conversation
+// again and produce a contradictory answer or a second order.
+func TestWorker_RedeliveryAfterEngineCommitDoesNotRerunConversation(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := testutil.CreateUser(t, pool, "+919812345678", "parent")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO saved_places (user_id, label, address) VALUES ($1, 'ghar', '123 Main St'), ($1, 'mandir', 'Temple Rd')",
+		userID)
+	require.NoError(t, err)
+
+	st := store.NewStore(pool)
+	booker := &conversation.FakeBooker{}
+	engine := conversation.NewEngine(st, llm.FakeExtractor{}, booker,
+		&conversation.PermissiveSafety{}, &conversation.FakeNotifier{}, nil)
+
+	_, err = engine.Handle(ctx, userID, "ghar se mandir jaana hai")
+	require.NoError(t, err)
+
+	const messageID = "wamid.CRASH_MARKER1"
+	var committedReply string
+	crashing := &fakeProcessor{fn: func(pctx context.Context, uid, text string) (conversation.Reply, error) {
+		reply, err := engine.HandleMessage(pctx, messageID, uid, text)
+		require.NoError(t, err)
+		committedReply = reply.Text
+		panic("simulated worker death after the engine committed")
+	}}
+	sender := &fakeSender{}
+	h1 := worker.NewHandler(worker.Options{
+		Store:     st,
+		Processor: crashing,
+		Resolver:  fakeResolver{"919812345678": userID},
+		Sender:    sender,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+	task := textTask(messageID, "haan")
+
+	func() {
+		defer func() {
+			require.NotNil(t, recover(), "the simulated crash must panic")
+		}()
+		_ = h1.Process(ctx, task)
+	}()
+
+	require.Contains(t, committedReply, "book ho gaya")
+	require.Equal(t, 0, sender.count(), "the crashed worker must not have sent a reply")
+
+	// The redelivery arrives after the crashed claim's lease. It must take over
+	// the same guard row and replay the stored reply.
+	_, err = pool.Exec(ctx,
+		"UPDATE worker_jobs SET started_at = now() - interval '5 minutes' WHERE job_key = $1",
+		jobs.MessageJobKey(messageID))
+	require.NoError(t, err)
+
+	replayProcessor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "CONTRADICTORY RERUN"}, nil
+	}}
+	h2 := worker.NewHandler(worker.Options{
+		Store:     st,
+		Processor: replayProcessor,
+		Resolver:  fakeResolver{"919812345678": userID},
+		Sender:    sender,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+	require.NoError(t, h2.Process(ctx, task))
+
+	require.Equal(t, 0, replayProcessor.callCount(),
+		"a committed turn must be replayed from the marker, not processed again")
+	require.Equal(t, 1, sender.count(), "the parent receives exactly one reply")
+	require.Equal(t, committedReply, sender.lastText(),
+		"the parent receives the stored reply, not a contradictory second answer")
+	require.Equal(t, 1, booker.BookCalls, "the replay must not book again")
+	require.Equal(t, 1, count(t, pool,
+		"SELECT count(*) FROM orders WHERE user_id = $1", userID),
+		"the replay must not create a second order")
+
+	var storedReply string
+	var deliveredAt pgtype.Timestamptz
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT reply_text, delivered_at FROM conversation_turns WHERE message_id = $1",
+		messageID).Scan(&storedReply, &deliveredAt))
+	require.Equal(t, committedReply, storedReply)
+	require.True(t, deliveredAt.Valid, "the replayed reply must be marked delivered")
 }
 
 func TestWorker_DeadLetterAuditDoesNotContainMessageText(t *testing.T) {

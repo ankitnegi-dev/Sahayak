@@ -24,7 +24,7 @@ func (h *TextHandler) Handle(ctx context.Context, task jobs.Task) error {
 		return nil // not a text message, skip
 	}
 
-	reply, err := h.Engine.Handle(ctx, task.From, task.Text)
+	reply, err := h.Engine.HandleMessage(ctx, task.MessageID, task.From, task.Text)
 	if err != nil {
 		return fmt.Errorf("conversation: handle: %w", err)
 	}

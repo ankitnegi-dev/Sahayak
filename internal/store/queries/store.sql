@@ -258,6 +258,26 @@ UPDATE message_outbox
 SET status = 'dead', last_error = $2
 WHERE id = $1 AND status = 'sending';
 
+-- name: InsertConversationTurn :execrows
+INSERT INTO conversation_turns (message_id, user_id)
+VALUES ($1, $2)
+ON CONFLICT (message_id) DO NOTHING;
+
+-- name: GetConversationTurn :one
+SELECT message_id, user_id, reply_text, delivered_at, created_at
+FROM conversation_turns
+WHERE message_id = $1;
+
+-- name: SetConversationTurnReply :execrows
+UPDATE conversation_turns
+SET reply_text = $2
+WHERE message_id = $1;
+
+-- name: MarkConversationTurnDelivered :execrows
+UPDATE conversation_turns
+SET delivered_at = $2
+WHERE message_id = $1 AND delivered_at IS NULL;
+
 -- name: ClaimWorkerJob :one
 INSERT INTO worker_jobs (job_key, state, started_at, attempts)
 VALUES ($1, 'running', $2, 1)
