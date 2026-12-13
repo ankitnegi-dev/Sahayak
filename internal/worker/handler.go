@@ -112,7 +112,7 @@ type Sender interface {
 // child's approval reply. The child's user ID always comes from the verified
 // sender phone, never from the message text.
 type ApprovalDecider interface {
-	DecideApproval(ctx context.Context, actorUserID, code string, approve bool) (conversation.Approval, error)
+	DecideApprovalMessage(ctx context.Context, messageID, actorUserID, code string, approve bool) (conversation.Approval, error)
 }
 
 // VoiceProcessor turns one voice note into text. The production implementation
@@ -561,9 +561,21 @@ func (h *Handler) handleUnknownSender(jobCtx, cleanupCtx context.Context, task j
 
 // handleChildMessage routes a child to the approval handler. The actor comes
 // from the verified sender phone; the message only supplies the verb and code.
+//
+// A decision marker is written in the same transaction as the decision. On a
+// redelivery the marker is read first, so a crash after the commit but before
+// the reply produces the stored acknowledgement instead of a second decision.
 func (h *Handler) handleChildMessage(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, userID string) error {
 	if h.approvals == nil {
 		return h.deadLetter(cleanupCtx, task, jobKey, errors.New("worker: approval handler is not configured"))
+	}
+
+	turn, err := h.store.Queries().GetApprovalTurn(jobCtx, task.MessageID)
+	switch {
+	case err == nil:
+		return h.replayApprovalTurn(jobCtx, cleanupCtx, task, jobKey, turn)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("worker: load approval turn: %w", err)
 	}
 
 	code, approve, ok := conversation.ParseApprovalCommand(task.Text)
@@ -571,27 +583,49 @@ func (h *Handler) handleChildMessage(jobCtx, cleanupCtx context.Context, task jo
 		return h.replyChild(jobCtx, cleanupCtx, task, jobKey, childInvalidReply)
 	}
 
-	if _, err := h.approvals.DecideApproval(jobCtx, userID, code, approve); err != nil {
+	approval, err := h.approvals.DecideApprovalMessage(jobCtx, task.MessageID, userID, code, approve)
+	if err != nil {
 		h.logInfo(jobCtx, "worker: approval decision rejected", "job_key", jobKey, "from", maskPhone(task.From), "error", err)
 		return h.replyChild(jobCtx, cleanupCtx, task, jobKey, childFailedReply)
 	}
 
-	reply := childDeniedReply
-	if approve {
-		reply = childApprovedReply
+	return h.replyChild(jobCtx, cleanupCtx, task, jobKey, approvalReply(approval.Status))
+}
+
+// replayApprovalTurn finishes a decision that already committed. It sends the
+// stored outcome once and records delivery; a fully delivered marker means the
+// job is already done and nothing is sent.
+func (h *Handler) replayApprovalTurn(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey string, turn store.ApprovalTurn) error {
+	if turn.DeliveredAt.Valid {
+		return h.complete(cleanupCtx, jobKey)
 	}
-	return h.replyChild(jobCtx, cleanupCtx, task, jobKey, reply)
+	return h.replyChild(jobCtx, cleanupCtx, task, jobKey, approvalReply(turn.Status))
+}
+
+// approvalReply maps a stored decision status onto the child's acknowledgement.
+func approvalReply(status string) string {
+	if status == "approved" {
+		return childApprovedReply
+	}
+	return childDeniedReply
 }
 
 // replyChild sends one deterministic acknowledgement and completes the job. A
 // send failure is retried; the approval decision itself is already committed
-// and is never undone by a message failure.
+// and is never undone by a message failure. Marking the approval turn delivered
+// is a no-op for replies that did not create a decision.
 func (h *Handler) replyChild(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, text string) error {
 	if err := h.sender.SendText(jobCtx, task.From, text); err != nil {
 		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
 			return retryErr
 		}
 		return fmt.Errorf("worker: send child reply: %w", err)
+	}
+	if _, err := h.store.Queries().MarkApprovalTurnDelivered(cleanupCtx, store.MarkApprovalTurnDeliveredParams{
+		MessageID:   task.MessageID,
+		DeliveredAt: pgtype.Timestamptz{Time: h.now().UTC(), Valid: true},
+	}); err != nil {
+		return fmt.Errorf("worker: mark approval turn delivered: %w", err)
 	}
 	if err := h.complete(cleanupCtx, jobKey); err != nil {
 		return err

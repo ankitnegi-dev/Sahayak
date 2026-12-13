@@ -21,6 +21,13 @@ type Approval struct {
 	DecidedAt     pgtype.Timestamptz `db:"decided_at" json:"decided_at"`
 }
 
+type ApprovalTurn struct {
+	MessageID   string             `db:"message_id" json:"message_id"`
+	Status      string             `db:"status" json:"status"`
+	DeliveredAt pgtype.Timestamptz `db:"delivered_at" json:"delivered_at"`
+	CreatedAt   pgtype.Timestamptz `db:"created_at" json:"created_at"`
+}
+
 type AuditLog struct {
 	ID         int64              `db:"id" json:"id"`
 	Actor      string             `db:"actor" json:"actor"`

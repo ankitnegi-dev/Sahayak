@@ -351,11 +351,21 @@ happen. The LLM cannot influence these rules (ADR-004).
 
 When a rule returns NeedsApproval, an approval row is created (with a
 15-minute expiry) and the conversation moves to `awaiting_approval`. The
-child must approve via the dashboard or `/approve <code>` in chat.
+child receives a WhatsApp message with the destination, the short code and the
+exact reply format `APPROVE <code>` or `DENY <code>`. Parsing is deterministic
+and never uses the LLM.
+
+The child's user ID always comes from the verified sender phone, never from
+the message text, so only an actively linked child of that parent can decide
+the code. An invalid, unknown, expired, already-decided or wrong-family code
+gets one safe reply and does not approve or book anything.
 
 On approval, the parent receives a confirmation message ("Pickup ... Drop ...
 Kya yeh sahi hai?") via the Notifier. On deny or expiry, the parent
-receives a short message and the conversation returns to idle.
+receives a short message and the conversation returns to idle. The decision
+and an `approval_turns` marker commit in one transaction, so a retry after a
+crash between the decision and the child's acknowledgement replays the stored
+outcome instead of deciding twice.
 
 In `awaiting_approval`, any message other than "cancel" gets a "still
 waiting for your family" reply and changes nothing. Only "cancel" voids

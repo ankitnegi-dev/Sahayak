@@ -1310,3 +1310,43 @@ replaceable, and a long or hostile file must not pin a worker.
 payload. A hostile file is rejected cheaply. The trade-off is that the ASR
 provider must be configured in production; development without a key logs a
 warning and leaves voice jobs unconfigured rather than pretending to transcribe.
+
+## ADR-054: Child approval routing and one decision per message
+
+**Status:** Accepted
+
+**Context:** A child's WhatsApp reply is an inbound message like any other. It
+must not reach the conversation engine, and a worker crash between committing
+an approval decision and sending the child an acknowledgement must not let a
+redelivery decide the code a second time.
+
+**Decision:**
+
+1. The resolver returns the verified sender's user ID and stored role. A
+   `child` message goes to the deterministic approval parser, which accepts
+   only `APPROVE <code>` or `DENY <code>` and never calls the LLM. Every other
+   child message gets the command instructions and changes nothing.
+
+2. `Engine.DecideApproval` receives that child ID, never an ID parsed from the
+   message. It requires the code to be pending, unexpired, and owned by a
+   parent the actor is actively linked to. Unknown, wrong-family, expired and
+   already-decided codes return an error, leave the approval undecided, create
+   no order and produce one safe reply.
+
+3. `DecideApprovalMessage` writes the decided status into `approval_turns`
+   keyed by the WhatsApp message ID in the same transaction as the approval
+   update, the conversation transition, the audit row and the parent
+   notification. The row is a decision marker, not an outbox.
+
+4. The worker checks `approval_turns` before deciding. A marker with no
+   `delivered_at` means the decision committed but the child's acknowledgement
+   did not: the worker sends the stored approved/denied reply and marks it
+   delivered. A marker with `delivered_at` means the message is finished and
+   nothing is sent. A duplicate delivery therefore produces one decision, one
+   parent notification and one child acknowledgement.
+
+**Consequences:** Approval state can only move once per child message. A crash
+before the reply is recoverable without guessing. As with the conversation
+marker in ADR-051, a crash after WhatsApp accepted a send but before the
+delivered timestamp is at-least-once for that one reply; the decision itself is
+never repeated.

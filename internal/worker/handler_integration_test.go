@@ -878,6 +878,166 @@ func TestWorker_RejectedVoiceRepliesWithoutRetrying(t *testing.T) {
 	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM voice_attempts"))
 }
 
+// A redelivery after the decision committed but before the child's
+// acknowledgement was sent must replay the stored outcome. The approval is
+// decided once, the parent is notified once, and the child receives the same
+// reply on the retry.
+func TestWorker_ChildDecisionReplaysAfterSendFailure(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testutil.CreateUser(t, pool, "+919800000011", "parent")
+	childID := testutil.CreateUser(t, pool, "+919800000012", "child")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')",
+		childID, parentID)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx,
+		"INSERT INTO conversations (user_id, state, context) VALUES ($1, 'awaiting_approval', '{}')",
+		parentID)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx,
+		"INSERT INTO approvals (user_id, child_id, order_snapshot, reason, short_code, expires_at) "+
+			"VALUES ($1, $2, $3, 'safety', 'CRASH1', now() + interval '15 minutes')",
+		parentID, childID, `{"pickup":"Home","drop":"Temple","request_id":"req-1"}`)
+	require.NoError(t, err)
+
+	notifier := &conversation.FakeNotifier{}
+	engine := conversation.NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &conversation.FakeBooker{},
+		&conversation.PermissiveSafety{}, notifier, nil)
+	sender := &fakeSender{}
+	h := worker.NewHandler(worker.Options{
+		Store:     store.NewStore(pool),
+		Processor: &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) { return conversation.Reply{}, nil }},
+		Resolver:  fakeRoleResolver{userID: childID, role: "child"},
+		Sender:    sender,
+		Approvals: engine,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+	task := textTask("wamid.CHILD_CRASH", "APPROVE CRASH1")
+	task.From = "919800000012"
+
+	sender.setError(errors.New("graph temporarily unavailable"))
+	require.Error(t, h.Process(ctx, task))
+
+	var status string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT status FROM approvals WHERE short_code = 'CRASH1'").Scan(&status))
+	require.Equal(t, "approved", status, "the decision commits even when the reply fails")
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM approval_turns WHERE message_id = 'wamid.CHILD_CRASH'"))
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM approval_turns WHERE message_id = 'wamid.CHILD_CRASH' AND delivered_at IS NULL"))
+	require.Len(t, notifier.Messages, 1, "the parent must be notified exactly once")
+
+	sender.setError(nil)
+	require.NoError(t, h.Process(ctx, task))
+	require.Equal(t, 1, sender.count())
+	require.Equal(t, "Approved. The parent will confirm the ride.", sender.lastText())
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM approval_turns WHERE message_id = 'wamid.CHILD_CRASH' AND delivered_at IS NOT NULL"))
+	require.Len(t, notifier.Messages, 1, "replaying must not notify the parent again")
+
+	// A duplicate delivery of the already-completed message sends nothing.
+	require.NoError(t, h.Process(ctx, task))
+	require.Equal(t, 1, sender.count())
+	require.Len(t, notifier.Messages, 1)
+	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM orders"))
+}
+
+// Every rejected approval input gets one safe reply and leaves the approval
+// undecided. Wrong-family, unknown, expired and already-decided codes are all
+// covered because each takes a different guard in DecideApproval.
+func TestWorker_RejectedApprovalInputsChangeNothing(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	parentID := testutil.CreateUser(t, pool, "+919800000021", "parent")
+	childID := testutil.CreateUser(t, pool, "+919800000022", "child")
+	otherParentID := testutil.CreateUser(t, pool, "+919800000023", "parent")
+	otherChildID := testutil.CreateUser(t, pool, "+919800000024", "child")
+	for _, link := range [][2]string{{childID, parentID}, {otherChildID, otherParentID}} {
+		_, err := pool.Exec(ctx,
+			"INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')",
+			link[0], link[1])
+		require.NoError(t, err)
+	}
+	_, err := pool.Exec(ctx,
+		"INSERT INTO conversations (user_id, state, context) VALUES ($1, 'awaiting_approval', '{}')",
+		parentID)
+	require.NoError(t, err)
+
+	for _, row := range []struct {
+		parent, child, status, code string
+		expires                     string
+	}{
+		{otherParentID, otherChildID, "pending", "WGFAM1", "now() + interval '15 minutes'"},
+		{parentID, childID, "pending", "OTHER1", "now() + interval '15 minutes'"},
+		{parentID, childID, "approved", "DONE01", "now() + interval '15 minutes'"},
+	} {
+		_, err := pool.Exec(ctx,
+			"INSERT INTO approvals (user_id, child_id, order_snapshot, reason, status, short_code, expires_at) "+
+				"VALUES ($1, $2, '{}', 'safety', $3, $4, "+row.expires+")",
+			row.parent, row.child, row.status, row.code)
+		require.NoError(t, err)
+	}
+	_, err = pool.Exec(ctx,
+		"INSERT INTO approvals (created_at, user_id, child_id, order_snapshot, reason, short_code, expires_at) "+
+			"VALUES (now() - interval '20 minutes', $1, $2, '{}', 'safety', 'OLD001', now() - interval '5 minutes')",
+		parentID, childID)
+	require.NoError(t, err)
+
+	notifier := &conversation.FakeNotifier{}
+	engine := conversation.NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &conversation.FakeBooker{},
+		&conversation.PermissiveSafety{}, notifier, nil)
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "ENGINE REACHED"}, nil
+	}}
+	sender := &fakeSender{}
+	h := worker.NewHandler(worker.Options{
+		Store:     store.NewStore(pool),
+		Processor: processor,
+		Resolver:  fakeRoleResolver{userID: childID, role: "child"},
+		Sender:    sender,
+		Approvals: engine,
+		Log:       discardLogger(),
+		JobLease:  time.Minute,
+	})
+
+	cases := []struct{ id, text string }{
+		{"wamid.REJECT1", "APPROVE WGFAM1"}, // another family's live code
+		{"wamid.REJECT2", "APPROVE NOPE99"}, // no such code
+		{"wamid.REJECT3", "APPROVE DONE01"}, // already approved
+		{"wamid.REJECT4", "APPROVE OLD001"}, // expired
+	}
+	for _, tc := range cases {
+		task := textTask(tc.id, tc.text)
+		task.From = "919800000022"
+		require.NoError(t, h.Process(ctx, task))
+		require.Equal(t, "This approval code is not valid or has expired. Nothing was changed.", sender.lastText())
+	}
+
+	require.Equal(t, len(cases), sender.count())
+	require.Equal(t, 0, processor.callCount())
+	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM orders"))
+	require.Equal(t, "pending", approvalStatus(t, pool, "WGFAM1"))
+	require.Equal(t, "pending", approvalStatus(t, pool, "OTHER1"))
+	require.Equal(t, "approved", approvalStatus(t, pool, "DONE01"))
+	require.NotEqual(t, "approved", approvalStatus(t, pool, "OLD001"))
+	require.NotEqual(t, "denied", approvalStatus(t, pool, "OLD001"))
+	for _, msg := range notifier.Messages {
+		require.NotContains(t, msg.Text, "Kya yeh sahi hai", "a rejected input must not ask the parent to confirm")
+	}
+}
+
+func approvalStatus(t *testing.T, pool *pgxpool.Pool, code string) string {
+	t.Helper()
+	var status string
+	require.NoError(t, pool.QueryRow(context.Background(),
+		"SELECT status FROM approvals WHERE short_code = $1", code).Scan(&status))
+	return status
+}
+
 func TestWorker_DeadLetterAuditDoesNotContainMessageText(t *testing.T) {
 	pool := testutil.Postgres(t)
 	testutil.CleanDB(t, pool)

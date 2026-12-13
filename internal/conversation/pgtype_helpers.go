@@ -2,6 +2,7 @@ package conversation
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -16,6 +17,10 @@ func pgtypeUUID(s string) pgtype.UUID {
 
 func pgtypeText(s string) pgtype.Text {
 	return pgtype.Text{String: s, Valid: true}
+}
+
+func pgtypeTimestamptz(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t, Valid: true}
 }
 
 func uuidToString(u pgtype.UUID) string {

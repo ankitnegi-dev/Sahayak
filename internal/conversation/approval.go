@@ -3,8 +3,10 @@ package conversation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/ankitnegi-dev/Sahayak/internal/safety"
 	"github.com/ankitnegi-dev/Sahayak/internal/store"
@@ -15,6 +17,23 @@ type Approval = safety.Approval
 
 // DecideApproval processes an approval decision from a child.
 func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, approve bool) (Approval, error) {
+	return e.decideApproval(ctx, "", actorUserID, code, approve)
+}
+
+// DecideApprovalMessage is DecideApproval for one inbound WhatsApp message.
+//
+// It records the resulting status against the message ID inside the same
+// transaction as the decision. The worker uses that record to replay the
+// acknowledgement when a delivery is retried after the decision committed but
+// before the reply was sent, so one decision can never be made twice.
+func (e *Engine) DecideApprovalMessage(ctx context.Context, messageID, actorUserID, code string, approve bool) (Approval, error) {
+	if strings.TrimSpace(messageID) == "" {
+		return Approval{}, errors.New("conversation: message id is required")
+	}
+	return e.decideApproval(ctx, messageID, actorUserID, code, approve)
+}
+
+func (e *Engine) decideApproval(ctx context.Context, messageID, actorUserID, code string, approve bool) (Approval, error) {
 	var approval Approval
 	err := e.store.WithTx(ctx, func(q *store.Queries) error {
 		now := e.clock.Now()
@@ -203,6 +222,19 @@ func (e *Engine) DecideApproval(ctx context.Context, actorUserID, code string, a
 			Details:    details,
 		}); auditErr != nil {
 			return fmt.Errorf("append audit: %w", auditErr)
+		}
+
+		// The marker commits with the decision. If the worker dies before it
+		// sends the acknowledgement, the redelivery finds this row and sends
+		// the stored outcome instead of deciding a second time.
+		if messageID != "" {
+			if insertErr := q.InsertApprovalTurn(ctx, store.InsertApprovalTurnParams{
+				MessageID: messageID,
+				Status:    status,
+				CreatedAt: pgtypeTimestamptz(now),
+			}); insertErr != nil {
+				return fmt.Errorf("record approval turn: %w", insertErr)
+			}
 		}
 
 		approval = Approval{

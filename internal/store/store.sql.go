@@ -423,6 +423,24 @@ func (q *Queries) GetApprovalByCode(ctx context.Context, shortCode string) (Appr
 	return i, err
 }
 
+const getApprovalTurn = `-- name: GetApprovalTurn :one
+SELECT message_id, status, delivered_at, created_at
+FROM approval_turns
+WHERE message_id = $1
+`
+
+func (q *Queries) GetApprovalTurn(ctx context.Context, messageID string) (ApprovalTurn, error) {
+	row := q.db.QueryRow(ctx, getApprovalTurn, messageID)
+	var i ApprovalTurn
+	err := row.Scan(
+		&i.MessageID,
+		&i.Status,
+		&i.DeliveredAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getConversation = `-- name: GetConversation :one
 SELECT user_id, state, context, updated_at
 FROM conversations
@@ -719,6 +737,22 @@ func (q *Queries) IncrementVoiceAttempts(ctx context.Context, arg IncrementVoice
 	return attempts, err
 }
 
+const insertApprovalTurn = `-- name: InsertApprovalTurn :exec
+INSERT INTO approval_turns (message_id, status, created_at)
+VALUES ($1, $2, $3)
+`
+
+type InsertApprovalTurnParams struct {
+	MessageID string             `db:"message_id" json:"message_id"`
+	Status    string             `db:"status" json:"status"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+}
+
+func (q *Queries) InsertApprovalTurn(ctx context.Context, arg InsertApprovalTurnParams) error {
+	_, err := q.db.Exec(ctx, insertApprovalTurn, arg.MessageID, arg.Status, arg.CreatedAt)
+	return err
+}
+
 const insertConversationTurn = `-- name: InsertConversationTurn :execrows
 INSERT INTO conversation_turns (message_id, user_id)
 VALUES ($1, $2)
@@ -977,6 +1011,25 @@ func (q *Queries) ListSavedPlaces(ctx context.Context, userID pgtype.UUID) ([]Sa
 		return nil, err
 	}
 	return items, nil
+}
+
+const markApprovalTurnDelivered = `-- name: MarkApprovalTurnDelivered :execrows
+UPDATE approval_turns
+SET delivered_at = $2
+WHERE message_id = $1 AND delivered_at IS NULL
+`
+
+type MarkApprovalTurnDeliveredParams struct {
+	MessageID   string             `db:"message_id" json:"message_id"`
+	DeliveredAt pgtype.Timestamptz `db:"delivered_at" json:"delivered_at"`
+}
+
+func (q *Queries) MarkApprovalTurnDelivered(ctx context.Context, arg MarkApprovalTurnDeliveredParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markApprovalTurnDelivered, arg.MessageID, arg.DeliveredAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const markConversationTurnDelivered = `-- name: MarkConversationTurnDelivered :execrows

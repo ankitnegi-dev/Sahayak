@@ -198,6 +198,20 @@ INSERT INTO approvals (user_id, child_id, order_snapshot, reason, short_code, cr
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING id, user_id, child_id, order_snapshot, reason, status, short_code, created_at, expires_at, decided_at;
 
+-- name: InsertApprovalTurn :exec
+INSERT INTO approval_turns (message_id, status, created_at)
+VALUES ($1, $2, $3);
+
+-- name: GetApprovalTurn :one
+SELECT message_id, status, delivered_at, created_at
+FROM approval_turns
+WHERE message_id = $1;
+
+-- name: MarkApprovalTurnDelivered :execrows
+UPDATE approval_turns
+SET delivered_at = $2
+WHERE message_id = $1 AND delivered_at IS NULL;
+
 -- name: GetApprovalByCode :one
 SELECT id, user_id, child_id, order_snapshot, reason, status, short_code, created_at, expires_at, decided_at
 FROM approvals
