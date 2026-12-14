@@ -212,6 +212,10 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 	if strings.TrimSpace(task.MessageID) == "" {
 		return jobs.Permanent(errors.New("worker: task has no message id"))
 	}
+	// Meta's webhook sends bare digits, and a task queued before the jobs
+	// boundary canonicalised them may still carry that form. Normalise here so
+	// every lookup, rate-limit key and outbound send uses E.164.
+	task.From = identity.CanonicalPhone(task.From)
 
 	jobKey := jobs.MessageJobKey(task.MessageID)
 	claimed, err := h.claim(ctx, jobKey)
@@ -393,6 +397,7 @@ func (h *Handler) ProcessApology(ctx context.Context, task jobs.Task) error {
 	if strings.TrimSpace(task.MessageID) == "" {
 		return jobs.Permanent(errors.New("worker: apology task has no message id"))
 	}
+	task.From = identity.CanonicalPhone(task.From)
 
 	jobKey := jobs.ApologyJobKey(task.MessageID)
 	claimed, err := h.claim(ctx, jobKey)

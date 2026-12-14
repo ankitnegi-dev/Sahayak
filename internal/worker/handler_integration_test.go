@@ -87,6 +87,15 @@ func (s *fakeSender) lastText() string {
 	return s.messages[len(s.messages)-1].Text
 }
 
+func (s *fakeSender) lastTo() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.messages) == 0 {
+		return ""
+	}
+	return s.messages[len(s.messages)-1].To
+}
+
 type fakeProcessor struct {
 	mu    sync.Mutex
 	calls int
@@ -133,7 +142,7 @@ func audioTask(messageID string) jobs.Task {
 	return jobs.Task{
 		Type:       jobs.TaskHandleInboundMessage,
 		MessageID:  messageID,
-		From:       "919812345678",
+		From:       "+919812345678",
 		Kind:       "audio",
 		MediaID:    "MEDIA-" + messageID,
 		MimeType:   "audio/ogg; codecs=opus",
@@ -149,7 +158,7 @@ func textTask(messageID, text string) jobs.Task {
 	return jobs.Task{
 		Type:       jobs.TaskHandleInboundMessage,
 		MessageID:  messageID,
-		From:       "919812345678",
+		From:       "+919812345678",
 		Kind:       "text",
 		Text:       text,
 		ReceivedAt: time.Now().UTC(),
@@ -161,7 +170,7 @@ func newHandler(t *testing.T, pool *pgxpool.Pool, processor worker.Processor, se
 	return worker.NewHandler(worker.Options{
 		Store:     store.NewStore(pool),
 		Processor: processor,
-		Resolver:  fakeResolver{"919812345678": userIDFromDB(t, pool)},
+		Resolver:  fakeResolver{"+919812345678": userIDFromDB(t, pool)},
 		Sender:    sender,
 		Log:       discardLogger(),
 		JobLease:  time.Minute,
@@ -340,7 +349,7 @@ func TestWorker_ConcurrentSameJobCreatesAtMostOneOrder(t *testing.T) {
 	h1 := worker.NewHandler(worker.Options{
 		Store:     st,
 		Processor: processor,
-		Resolver:  fakeResolver{"919812345678": userID},
+		Resolver:  fakeResolver{"+919812345678": userID},
 		Sender:    sender,
 		Log:       discardLogger(),
 		JobLease:  time.Minute,
@@ -348,7 +357,7 @@ func TestWorker_ConcurrentSameJobCreatesAtMostOneOrder(t *testing.T) {
 	h2 := worker.NewHandler(worker.Options{
 		Store:     st,
 		Processor: processor,
-		Resolver:  fakeResolver{"919812345678": userID},
+		Resolver:  fakeResolver{"+919812345678": userID},
 		Sender:    sender,
 		Log:       discardLogger(),
 		JobLease:  time.Minute,
@@ -410,7 +419,7 @@ func TestWorker_SameJobTwiceCreatesAtMostOneOrder(t *testing.T) {
 	h := worker.NewHandler(worker.Options{
 		Store:     st,
 		Processor: engine,
-		Resolver:  fakeResolver{"919812345678": userID},
+		Resolver:  fakeResolver{"+919812345678": userID},
 		Sender:    sender,
 		Log:       discardLogger(),
 		JobLease:  time.Minute,
@@ -537,7 +546,7 @@ func TestWorker_JobDeadlineCancelsBeforeLeaseTakeover(t *testing.T) {
 	h1 := worker.NewHandler(worker.Options{
 		Store:      store.NewStore(pool),
 		Processor:  processor,
-		Resolver:   fakeResolver{"919812345678": userID},
+		Resolver:   fakeResolver{"+919812345678": userID},
 		Sender:     sender,
 		Log:        discardLogger(),
 		JobLease:   lease,
@@ -549,7 +558,7 @@ func TestWorker_JobDeadlineCancelsBeforeLeaseTakeover(t *testing.T) {
 	h2 := worker.NewHandler(worker.Options{
 		Store:      store.NewStore(pool),
 		Processor:  secondProcessor,
-		Resolver:   fakeResolver{"919812345678": userID},
+		Resolver:   fakeResolver{"+919812345678": userID},
 		Sender:     sender,
 		Log:        discardLogger(),
 		JobLease:   lease,
@@ -615,7 +624,7 @@ func TestWorker_RedeliveryAfterEngineCommitDoesNotRerunConversation(t *testing.T
 	h1 := worker.NewHandler(worker.Options{
 		Store:     st,
 		Processor: crashing,
-		Resolver:  fakeResolver{"919812345678": userID},
+		Resolver:  fakeResolver{"+919812345678": userID},
 		Sender:    sender,
 		Log:       discardLogger(),
 		JobLease:  time.Minute,
@@ -645,7 +654,7 @@ func TestWorker_RedeliveryAfterEngineCommitDoesNotRerunConversation(t *testing.T
 	h2 := worker.NewHandler(worker.Options{
 		Store:     st,
 		Processor: replayProcessor,
-		Resolver:  fakeResolver{"919812345678": userID},
+		Resolver:  fakeResolver{"+919812345678": userID},
 		Sender:    sender,
 		Log:       discardLogger(),
 		JobLease:  time.Minute,
@@ -698,6 +707,8 @@ func TestWorker_UnknownSenderGetsOnePoliteReplyAndSkipsEngine(t *testing.T) {
 	h := newHandler(now)
 	require.NoError(t, h.Process(ctx, textTask("wamid.UNKNOWN1", "hello")))
 	require.Equal(t, 1, sender.count())
+	require.Equal(t, "+919812345678", sender.lastTo(),
+		"a bare webhook number must be sent back as E.164 so Meta does not prepend the country code")
 	require.Equal(t, 0, processor.callCount(), "an unknown sender must never reach the engine")
 	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.UNKNOWN1")))
 
@@ -795,7 +806,7 @@ func TestWorker_VoiceNoteTranscribesThenReachesEngine(t *testing.T) {
 		Store: store.NewStore(pool),
 		Processor: conversation.NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &conversation.FakeBooker{},
 			&conversation.PermissiveSafety{}, &conversation.FakeNotifier{}, nil),
-		Resolver: fakeResolver{"919812345678": userID},
+		Resolver: fakeResolver{"+919812345678": userID},
 		Sender:   sender,
 		Voice:    transcriber,
 		Log:      discardLogger(),
@@ -832,7 +843,7 @@ func TestWorker_UnusableVoiceAsksTwiceThenNotifiesChild(t *testing.T) {
 	h := worker.NewHandler(worker.Options{
 		Store:         store.NewStore(pool),
 		Processor:     processor,
-		Resolver:      fakeResolver{"919812345678": parentID},
+		Resolver:      fakeResolver{"+919812345678": parentID},
 		Sender:        sender,
 		Voice:         transcriber,
 		VoiceFailures: failures,
@@ -864,7 +875,7 @@ func TestWorker_RejectedVoiceRepliesWithoutRetrying(t *testing.T) {
 	h := worker.NewHandler(worker.Options{
 		Store:     store.NewStore(pool),
 		Processor: processor,
-		Resolver:  fakeResolver{"919812345678": userID},
+		Resolver:  fakeResolver{"+919812345678": userID},
 		Sender:    sender,
 		Voice:     &fakeVoice{err: fmt.Errorf("%w: 121s too long", voice.ErrRejected)},
 		Log:       discardLogger(),

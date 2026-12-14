@@ -25,7 +25,8 @@ part-time).
 | 4 | Data layer: schema, goose migrations, sqlc | **done** |
 | 5 | Conversation engine: state machine, Claude tool use | **done** |
 | 6 | Safety layer: caps, approval rules, rate limits, kill switch | **done** |
-| 7 | Child dashboard: Next.js + Go API | not started |
+| 7a | WhatsApp family flow: verified senders, voice notes, child approval, booking | **done** |
+| 7b | Child dashboard: Next.js + Go API | not started |
 | 8 | Booking: deep links, then Beckn/ONDC sandbox | not started |
 | 9 | Reliability: retries, circuit breakers, reconciliation | not started |
 | 10 | Observability and security | not started |
@@ -118,7 +119,11 @@ module. See [ADR-009](docs/decisions.md).
 - **Go 1.24+**, check with `go version`
 - **Docker Desktop**, for local Postgres and Redis
 - **Git**
-- Later: **Node 20+** for the dashboard, **ffmpeg** for audio conversion
+- **ffmpeg** on `PATH` for voice-note conversion. Without it, voice jobs fail; the
+  end-to-end test also runs ffmpeg for real.
+- **ngrok** (or another HTTPS tunnel) and a Meta app with the WhatsApp product,
+  for the end-to-end WhatsApp demo.
+- Later: **Node 20+** for the dashboard.
 
 On Windows, `go test -race` also needs a C compiler, because the race detector
 uses cgo. Install MinGW and make sure `gcc` is on your `PATH`. CI runs on
@@ -165,6 +170,110 @@ go run ./cmd/seed
 command is idempotent and uses one transaction, so running it again changes the
 same rows. An unseeded number gets one polite reply per 24 hours and never
 reaches the conversation engine.
+
+### End-to-end WhatsApp demo
+
+This is the full Phase 7a path: voice note, transcript, unsaved destination,
+child approval, parent confirmation, one order.
+
+**1. Configure the app and the seed.** Copy `.env.example` to `.env` and fill in
+the WhatsApp and ASR values. The webhook is mounted only when
+`WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET` and a database are configured, so
+set them before starting the API.
+
+```bash
+# Meta: WhatsApp > API Setup
+WHATSAPP_ACCESS_TOKEN=...
+WHATSAPP_PHONE_NUMBER_ID=...
+# Meta: App Settings > Basic (used to verify X-Hub-Signature-256)
+WHATSAPP_APP_SECRET=...
+# Any value you choose; Meta echoes it during the GET handshake
+WHATSAPP_VERIFY_TOKEN=...
+
+# One ASR provider. Sarvam is the default.
+ASR_PROVIDER=sarvam
+SARVAM_API_KEY=...
+
+# The demo family. Use E.164 numbers that can receive WhatsApp messages.
+SEED_PARENT_PHONE=+919800000001
+SEED_CHILD_PHONE=+919800000002
+SEED_PICKUP_ADDRESS=12 Home Street
+SEED_DROP_ADDRESS=Temple Road
+```
+
+**2. Start infrastructure, migrate and seed.**
+
+```bash
+make up
+make migrate-up
+go run ./cmd/seed
+```
+
+**3. Run both processes** in separate terminals:
+
+```bash
+make run-api
+make run-worker
+```
+
+**4. Expose the API and register the webhook.** Start ngrok and copy the HTTPS
+address:
+
+```bash
+ngrok http 8080
+```
+
+In the Meta App Dashboard, open **WhatsApp > Configuration > Webhook > Edit**:
+
+- Callback URL: `https://<ngrok-host>/webhook`
+- Verify token: the exact `WHATSAPP_VERIFY_TOKEN` value
+- Click **Verify and save**, then subscribe to the **`messages`** field
+
+The API answers Meta's GET handshake with `hub.challenge` only when
+`hub.mode=subscribe` and the token matches. Meta signs every POST with
+`X-Hub-Signature-256`; a bad signature gets `403`, a database failure gets
+`500` so Meta retries, and a duplicate message ID gets `200` without a second
+job.
+
+**5. Drive the demo.**
+
+1. From the seeded parent number, send a voice note such as
+   *"ghar se IGI Airport Terminal 3"*. The transcript is processed in memory
+   and the audio is wiped.
+2. The seeded child receives a message with the destination and a code:
+   `Reply APPROVE <code> or DENY <code>`.
+3. From the child number, reply `APPROVE <code>`.
+4. The parent receives the pickup/drop confirmation question.
+5. The parent replies `haan`. The booking runs once and the parent receives the
+   booking reply.
+
+The approval code expires after 15 minutes. Only the actively linked child of
+that parent can decide it. An invalid, wrong, expired or already-decided code
+gets one safe reply and changes nothing.
+
+Free-form messages are only allowed inside Meta's 24-hour customer service
+window. Outside it the notifier falls back to the approved
+`sahayak_approval_request` or `sahayak_notice` template; create and approve both
+as described in [WhatsApp templates](#whatsapp-templates). See
+[ADR-048](docs/decisions.md).
+
+**6. Run the same path automatically.** The end-to-end test uses a signed
+webhook, real Postgres, real Redis/asynq, the real relay, ffmpeg, the real
+Sarvam client and a fake Graph API. It asserts exactly one order and one
+message per decision, including duplicate webhook delivery and an asynq
+redelivery:
+
+```bash
+TEST_DATABASE_URL='postgres://parentbot:parentbot@localhost:5432/parentbot_test?sslmode=disable' \
+TEST_REDIS_URL='redis://localhost:6379/15' \
+go test -count=1 -tags integration -race -p 1 ./internal/e2e
+```
+
+Meta's webhook, Media API, Media Download API, Messages API, customer service
+window and template component rules were checked against the current Cloud API
+documentation on 2026-12-13. The media download requires the bearer token even
+though the returned URL is short-lived, and outbound numbers are sent in E.164
+with the leading plus so Meta does not prepend the business country code.
 
 ---
 

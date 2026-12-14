@@ -1036,7 +1036,11 @@ func (e *Engine) evaluateBookingSafety(ctx context.Context, q *store.Queries, us
 			return StateError, replies.RenderBookingFailed(lang), fmt.Errorf("marshal snapshot: %w", marshalErr)
 		}
 
-		shortCode := newRequestID()[:6]
+		// Uppercase so the code in the message, the stored row and the
+		// parsed child reply all agree byte for byte. The parser normalises
+		// typed input to upper case, so a lowercase stored code could never
+		// be approved.
+		shortCode := strings.ToUpper(newRequestID()[:6])
 		expiresAt := now.Add(15 * time.Minute)
 		created, err := q.CreateApproval(ctx, store.CreateApprovalParams{
 			UserID:        pgtypeUUID(userID),

@@ -28,7 +28,7 @@ func NewPhoneResolver(s *store.Store) *PhoneResolver {
 
 // ResolveUser implements the worker resolver contract.
 func (r *PhoneResolver) ResolveUser(ctx context.Context, phone string) (string, string, error) {
-	user, err := r.store.Queries().GetUserByPhone(ctx, phone)
+	user, err := r.store.Queries().GetUserByPhone(ctx, identity.CanonicalPhone(phone))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", ErrUnknownSender
 	}

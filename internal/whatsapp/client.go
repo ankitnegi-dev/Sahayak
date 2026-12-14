@@ -356,6 +356,10 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaURL string) ([]byte, er
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp: build media request: %w", err)
 	}
+	// The Media Download API requires the access token even though the URL is
+	// already short-lived. Meta's media reference says the request fails when
+	// the token is omitted (checked 2026-12-13).
+	req.Header.Set("Authorization", "Bearer "+c.accessToken)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

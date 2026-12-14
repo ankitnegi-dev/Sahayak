@@ -14,6 +14,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ankitnegi-dev/Sahayak/internal/identity"
 	"github.com/ankitnegi-dev/Sahayak/internal/whatsapp"
 )
 
@@ -43,7 +44,9 @@ type Task struct {
 	// write it to the audit log and reconcile retries.
 	MessageID string `json:"message_id"`
 
-	// From is the parent's WhatsApp ID, international format, no leading plus.
+	// From is the sender's WhatsApp ID in E.164 form, with the leading plus.
+	// Meta's webhook sends bare digits; FromWhatsApp canonicalises them so
+	// identity lookup and outbound sends both use one representation.
 	From string `json:"from"`
 
 	// ProfileName is the parent's display name if Meta sent one.
@@ -83,7 +86,7 @@ func FromWhatsApp(msg whatsapp.IncomingMessage) Task {
 	return Task{
 		Type:        TaskHandleInboundMessage,
 		MessageID:   msg.ID,
-		From:        msg.From,
+		From:        identity.CanonicalPhone(msg.From),
 		ProfileName: msg.ProfileName,
 		Kind:        msg.Type,
 		Text:        msg.Text,

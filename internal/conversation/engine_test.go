@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1616,6 +1617,8 @@ func TestApproval_NotificationCarriesCodeAndInstructions(t *testing.T) {
 	require.Equal(t, childID, approval.To)
 	require.Equal(t, "IGI Airport Terminal 3", approval.Destination)
 	require.Equal(t, code, approval.Code)
+	require.Equal(t, strings.ToUpper(code), code,
+		"the stored code must already be upper case so the child's normalised reply matches it")
 	require.Contains(t, approval.Text, "Reply APPROVE "+code+" or DENY "+code)
 }
 

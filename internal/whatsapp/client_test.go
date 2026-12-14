@@ -313,6 +313,9 @@ func TestGetMediaURL_EmptyID(t *testing.T) {
 func TestDownloadMedia_Success(t *testing.T) {
 	// The CDN host is separate from the API host, mirroring reality.
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer test-access-token" {
+			t.Errorf("Authorization = %q, want Bearer token", got)
+		}
 		_, _ = w.Write([]byte("OGG-AUDIO-BYTES"))
 	}))
 	defer cdn.Close()

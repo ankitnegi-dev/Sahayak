@@ -36,8 +36,10 @@ func TestFromWhatsApp_CarriesEveryField(t *testing.T) {
 	if task.MessageID != msg.ID {
 		t.Errorf("MessageID = %q, want %q", task.MessageID, msg.ID)
 	}
-	if task.From != msg.From {
-		t.Errorf("From = %q, want %q", task.From, msg.From)
+	// Meta sends the sender without a plus. The task boundary stores E.164 so
+	// the resolver and the Graph send both receive an unambiguous number.
+	if task.From != "+"+msg.From {
+		t.Errorf("From = %q, want %q", task.From, "+"+msg.From)
 	}
 	if task.ProfileName != msg.ProfileName {
 		t.Errorf("ProfileName = %q", task.ProfileName)

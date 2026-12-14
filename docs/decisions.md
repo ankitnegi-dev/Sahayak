@@ -1350,3 +1350,70 @@ before the reply is recoverable without guessing. As with the conversation
 marker in ADR-051, a crash after WhatsApp accepted a send but before the
 delivered timestamp is at-least-once for that one reply; the decision itself is
 never repeated.
+
+## ADR-055: End-to-end webhook verification harness
+
+**Status:** Accepted
+
+**Context:** Per-package tests proved the inbox, worker, voice pipeline and
+approval engine separately. None of them proved the whole path: a signed Meta
+webhook entering the real router, the inbox/outbox transaction, the relay, a
+real asynq worker, the in-memory voice pipeline, the conversation engine, the
+child's approval, the parent's confirmation and the booking. That gap is
+exactly where wiring mistakes live.
+
+**Decision:**
+
+1. `internal/e2e` contains one integration test,
+   `TestEndToEnd_WebhookVoiceApprovalBooking`. It starts the real chi router,
+   signs the webhook with `X-Hub-Signature-256`, writes through
+   `outbox.Inbox`, drains the real `outbox.Relay`, and runs a real
+   `worker.Server` against Redis database 15. The database is real Postgres.
+
+2. Fakes exist only outside the service boundary: an HTTP Graph API/CDN, an
+   HTTP Sarvam-compatible ASR endpoint, the deterministic
+   `llm.FakeExtractor`, and `conversation.FakeBooker`. The production WhatsApp
+   client, Sarvam client, ffmpeg converter, notifier, safety checker, approval
+   engine and worker handler all run unchanged.
+
+3. The script is the Phase 7a acceptance path. A parent sends a voice note for
+   an unsaved destination. The worker resolves the verified sender, downloads
+   the media, converts it with ffmpeg, transcribes it, extracts the intent and
+   asks the active child for approval. The child replies `APPROVE <code>`,
+   the parent receives the confirmation prompt, and the parent replies `haan`.
+   The assertions are one order, one booking-provider call, one child
+   acknowledgement, one parent prompt and one booking reply.
+
+4. Meta re-delivers both decision webhooks with the same message IDs. The test
+   asserts `processed_messages = 3`, `message_outbox = 3`, one order and one
+   message per decision. It then calls `Handler.Process` again with the same
+   completed task to prove the worker guard is also idempotent under an asynq
+   redelivery.
+
+5. Current Meta documentation was checked on 2026-12-13 before relying on the
+   shapes: the `messages` webhook reference (entry/changes/value/messages,
+   `from`, `wa_id`, audio media ID), the Media API and Media Download API
+   (`GET /MEDIA_ID`, five-minute URL, bearer token required on the download),
+   the Messages API (`POST /PHONE_NUMBER_ID/messages`, E.164 `to`), the
+   customer service window (24 hours, templates outside it), and the template
+   components/parameter rules already recorded in ADR-049 and ADR-050.
+
+   The documentation review found two defects that the harness now pins:
+   `DownloadMedia` was not sending the bearer token, and outbound replies used
+   the webhook's bare-digit sender form. Meta prepends the business country
+   code when the plus is absent, so a reply could be misdelivered. Webhook
+   tasks now canonicalise `from` to E.164 in `jobs.FromWhatsApp`, the worker
+   canonicalises older queued tasks, and the resolver uses the same form.
+   Approval short codes are generated in upper case because the deterministic
+   child parser normalises typed input to upper case.
+
+6. The harness requires ffmpeg on `PATH`, `TEST_DATABASE_URL`, and
+   `TEST_REDIS_URL` pointing at Redis database 15. It runs with:
+   `go test -count=1 -tags integration -race -p 1 ./internal/e2e`.
+
+**Consequences:** The Phase 7a path has a real acceptance test instead of a
+collection of passing units. The harness is deliberately not hermetic: it uses
+Postgres, Redis, ffmpeg and real HTTP clients, because that is the point. It
+does not cover real Meta delivery, template approval, a real booking provider,
+the dashboard, or BSUID-only senders; phone-based identity remains the Phase 7a
+scope and BSUID support is a follow-up.

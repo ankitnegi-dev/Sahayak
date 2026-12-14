@@ -215,8 +215,8 @@ func TestWebhookEvent_ValidAudioAccepted(t *testing.T) {
 	if task.Kind != whatsapp.MessageTypeAudio {
 		t.Errorf("Kind = %q, want %q", task.Kind, whatsapp.MessageTypeAudio)
 	}
-	if task.From != testSender {
-		t.Errorf("From = %q, want %q", task.From, testSender)
+	if task.From != "+"+testSender {
+		t.Errorf("From = %q, want %q", task.From, "+"+testSender)
 	}
 	if task.ProfileName != "Papa" {
 		t.Errorf("ProfileName = %q, want %q", task.ProfileName, "Papa")
