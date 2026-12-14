@@ -399,6 +399,24 @@ func (q *Queries) GetApproval(ctx context.Context, id pgtype.UUID) (Approval, er
 	return i, err
 }
 
+const getApprovalAttempts = `-- name: GetApprovalAttempts :one
+SELECT phone, failures, window_started_at, updated_at
+FROM approval_attempts
+WHERE phone = $1
+`
+
+func (q *Queries) GetApprovalAttempts(ctx context.Context, phone string) (ApprovalAttempt, error) {
+	row := q.db.QueryRow(ctx, getApprovalAttempts, phone)
+	var i ApprovalAttempt
+	err := row.Scan(
+		&i.Phone,
+		&i.Failures,
+		&i.WindowStartedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getApprovalByCode = `-- name: GetApprovalByCode :one
 SELECT id, user_id, child_id, order_snapshot, reason, status, short_code, created_at, expires_at, decided_at
 FROM approvals
@@ -1123,6 +1141,35 @@ func (q *Queries) MarkOutboxSent(ctx context.Context, arg MarkOutboxSentParams) 
 	return result.RowsAffected(), nil
 }
 
+const recordApprovalFailure = `-- name: RecordApprovalFailure :one
+INSERT INTO approval_attempts (phone, failures, window_started_at, updated_at)
+VALUES ($1, 1, $2, $2)
+ON CONFLICT (phone) DO UPDATE
+SET failures = CASE
+        WHEN approval_attempts.window_started_at <= $3 THEN 1
+        ELSE approval_attempts.failures + 1
+    END,
+    window_started_at = CASE
+        WHEN approval_attempts.window_started_at <= $3 THEN $2
+        ELSE approval_attempts.window_started_at
+    END,
+    updated_at = $2
+RETURNING failures
+`
+
+type RecordApprovalFailureParams struct {
+	Phone             string             `db:"phone" json:"phone"`
+	WindowStartedAt   pgtype.Timestamptz `db:"window_started_at" json:"window_started_at"`
+	WindowStartedAt_2 pgtype.Timestamptz `db:"window_started_at_2" json:"window_started_at_2"`
+}
+
+func (q *Queries) RecordApprovalFailure(ctx context.Context, arg RecordApprovalFailureParams) (int32, error) {
+	row := q.db.QueryRow(ctx, recordApprovalFailure, arg.Phone, arg.WindowStartedAt, arg.WindowStartedAt_2)
+	var failures int32
+	err := row.Scan(&failures)
+	return failures, err
+}
+
 const recordBookingRequest = `-- name: RecordBookingRequest :exec
 INSERT INTO booking_requests (user_id, request_id, created_at)
 VALUES ($1, $2, $3)
@@ -1155,6 +1202,22 @@ type ReleaseUnknownSenderReplyParams struct {
 
 func (q *Queries) ReleaseUnknownSenderReply(ctx context.Context, arg ReleaseUnknownSenderReplyParams) error {
 	_, err := q.db.Exec(ctx, releaseUnknownSenderReply, arg.Phone, arg.LastRepliedAt)
+	return err
+}
+
+const resetApprovalAttempts = `-- name: ResetApprovalAttempts :exec
+UPDATE approval_attempts
+SET failures = 0, updated_at = $2
+WHERE phone = $1
+`
+
+type ResetApprovalAttemptsParams struct {
+	Phone     string             `db:"phone" json:"phone"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+}
+
+func (q *Queries) ResetApprovalAttempts(ctx context.Context, arg ResetApprovalAttemptsParams) error {
+	_, err := q.db.Exec(ctx, resetApprovalAttempts, arg.Phone, arg.UpdatedAt)
 	return err
 }
 

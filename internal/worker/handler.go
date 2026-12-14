@@ -64,11 +64,23 @@ const unknownSenderReply = "Namaste. Yeh Sahayak ka number hai. Aapka number kis
 const unknownSenderWindow = 24 * time.Hour
 
 const (
-	childApprovedReply = "Approved. The parent will confirm the ride."
-	childDeniedReply   = "Denied. The parent has been told."
-	childInvalidReply  = "Reply APPROVE <code> or DENY <code>. Example: APPROVE A1B2C3"
-	childFailedReply   = "This approval code is not valid or has expired. Nothing was changed."
+	childApprovedReply    = "Approved. The parent will confirm the ride."
+	childDeniedReply      = "Denied. The parent has been told."
+	childInvalidReply     = "Reply APPROVE <code> or DENY <code>. Example: APPROVE A1B2C3"
+	childFailedReply      = "This approval code is not valid or has expired. Nothing was changed."
+	childRateLimitedReply = "Too many incorrect approval codes. Please wait 15 minutes and try again."
+	parentApprovalReply   = "Only a linked family member can approve a ride. Nothing was changed."
 )
+
+// maxApprovalFailures is the number of wrong codes one verified sender may
+// submit inside approvalFailureWindow before further attempts are refused.
+// The limiter keys on the verified phone, never on a user ID supplied by the
+// message, and it does not reveal whether the code or the account exists.
+const maxApprovalFailures = 5
+
+// approvalFailureWindow matches the approval lifetime. A code that expires
+// cannot be guessed after the parent has already been told to start again.
+const approvalFailureWindow = 15 * time.Minute
 
 const (
 	voiceRepeatReply   = "Aawaz samajh nahi aayi. Kripya phir se voice note bhejein."
@@ -266,6 +278,13 @@ func (h *Handler) Process(ctx context.Context, task jobs.Task) error {
 // Voice notes reach this path with the transcript as text, so there is exactly
 // one place that talks to the engine and sends the answer.
 func (h *Handler) handleParentText(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey, userID, text string) error {
+	// Parent accounts can never decide an approval, even when they know the
+	// code. Reject the command before the engine so it cannot be interpreted
+	// as a new booking or a correction.
+	if _, _, ok := conversation.ParseApprovalCommand(text); ok {
+		return h.replyParentAndComplete(jobCtx, cleanupCtx, task, jobKey, parentApprovalReply)
+	}
+
 	reply, err := h.processMessage(jobCtx, task, userID, text)
 	if err == nil && jobCtx.Err() != nil {
 		err = jobCtx.Err()
@@ -367,12 +386,12 @@ func (h *Handler) replyParentAndComplete(jobCtx, cleanupCtx context.Context, tas
 		if retryErr := h.markRetry(cleanupCtx, jobKey, task.Text, err); retryErr != nil {
 			return retryErr
 		}
-		return fmt.Errorf("worker: send voice reply: %w", err)
+		return fmt.Errorf("worker: send reply: %w", err)
 	}
 	if err := h.complete(cleanupCtx, jobKey); err != nil {
 		return err
 	}
-	h.logInfo(jobCtx, "worker: voice turn finished", "job_key", jobKey, "from", maskPhone(task.From))
+	h.logInfo(jobCtx, "worker: reply sent", "job_key", jobKey, "from", maskPhone(task.From))
 	return nil
 }
 
@@ -588,13 +607,75 @@ func (h *Handler) handleChildMessage(jobCtx, cleanupCtx context.Context, task jo
 		return h.replyChild(jobCtx, cleanupCtx, task, jobKey, childInvalidReply)
 	}
 
+	limited, err := h.approvalRateLimited(jobCtx, task.From)
+	if err != nil {
+		return err
+	}
+	if limited {
+		h.logInfo(jobCtx, "worker: approval attempts rate limited", "job_key", jobKey, "from", maskPhone(task.From))
+		return h.replyChild(jobCtx, cleanupCtx, task, jobKey, childRateLimitedReply)
+	}
+
 	approval, err := h.approvals.DecideApprovalMessage(jobCtx, task.MessageID, userID, code, approve)
 	if err != nil {
-		h.logInfo(jobCtx, "worker: approval decision rejected", "job_key", jobKey, "from", maskPhone(task.From), "error", err)
+		failures, recordErr := h.recordApprovalFailure(cleanupCtx, task.From)
+		if recordErr != nil {
+			return recordErr
+		}
+		h.logInfo(jobCtx, "worker: approval decision rejected",
+			"job_key", jobKey,
+			"from", maskPhone(task.From),
+			"failures", failures,
+			"error", err,
+		)
 		return h.replyChild(jobCtx, cleanupCtx, task, jobKey, childFailedReply)
 	}
 
+	if err := h.resetApprovalFailures(cleanupCtx, task.From); err != nil {
+		return err
+	}
 	return h.replyChild(jobCtx, cleanupCtx, task, jobKey, approvalReply(approval.Status))
+}
+
+// approvalRateLimited reports whether this verified sender has used all of its
+// attempts inside the current window. The check runs before the decision, so a
+// guessed code cannot reach the approval engine while the sender is limited.
+func (h *Handler) approvalRateLimited(ctx context.Context, phone string) (bool, error) {
+	row, err := h.store.Queries().GetApprovalAttempts(ctx, phone)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("worker: load approval attempts: %w", err)
+	}
+	windowEnds := row.WindowStartedAt.Time.Add(approvalFailureWindow)
+	return row.Failures >= maxApprovalFailures && h.now().UTC().Before(windowEnds), nil
+}
+
+// recordApprovalFailure increments the sender's failed-code count, starting a
+// new window when the previous one has elapsed.
+func (h *Handler) recordApprovalFailure(ctx context.Context, phone string) (int32, error) {
+	now := h.now().UTC()
+	failures, err := h.store.Queries().RecordApprovalFailure(ctx, store.RecordApprovalFailureParams{
+		Phone:             phone,
+		WindowStartedAt:   pgtype.Timestamptz{Time: now, Valid: true},
+		WindowStartedAt_2: pgtype.Timestamptz{Time: now.Add(-approvalFailureWindow), Valid: true},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("worker: record approval failure: %w", err)
+	}
+	return failures, nil
+}
+
+// resetApprovalFailures clears the sender's count after a committed decision.
+func (h *Handler) resetApprovalFailures(ctx context.Context, phone string) error {
+	if err := h.store.Queries().ResetApprovalAttempts(ctx, store.ResetApprovalAttemptsParams{
+		Phone:     phone,
+		UpdatedAt: pgtype.Timestamptz{Time: h.now().UTC(), Valid: true},
+	}); err != nil {
+		return fmt.Errorf("worker: reset approval attempts: %w", err)
+	}
+	return nil
 }
 
 // replayApprovalTurn finishes a decision that already committed. It sends the
@@ -603,6 +684,12 @@ func (h *Handler) handleChildMessage(jobCtx, cleanupCtx context.Context, task jo
 func (h *Handler) replayApprovalTurn(jobCtx, cleanupCtx context.Context, task jobs.Task, jobKey string, turn store.ApprovalTurn) error {
 	if turn.DeliveredAt.Valid {
 		return h.complete(cleanupCtx, jobKey)
+	}
+	// A decision committed before the original handler could clear the
+	// failure count. Clear it now so the replay leaves the same state as a
+	// first-time success.
+	if err := h.resetApprovalFailures(cleanupCtx, task.From); err != nil {
+		return err
 	}
 	return h.replyChild(jobCtx, cleanupCtx, task, jobKey, approvalReply(turn.Status))
 }

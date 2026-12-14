@@ -212,6 +212,31 @@ UPDATE approval_turns
 SET delivered_at = $2
 WHERE message_id = $1 AND delivered_at IS NULL;
 
+-- name: GetApprovalAttempts :one
+SELECT phone, failures, window_started_at, updated_at
+FROM approval_attempts
+WHERE phone = $1;
+
+-- name: RecordApprovalFailure :one
+INSERT INTO approval_attempts (phone, failures, window_started_at, updated_at)
+VALUES ($1, 1, $2, $2)
+ON CONFLICT (phone) DO UPDATE
+SET failures = CASE
+        WHEN approval_attempts.window_started_at <= $3 THEN 1
+        ELSE approval_attempts.failures + 1
+    END,
+    window_started_at = CASE
+        WHEN approval_attempts.window_started_at <= $3 THEN $2
+        ELSE approval_attempts.window_started_at
+    END,
+    updated_at = $2
+RETURNING failures;
+
+-- name: ResetApprovalAttempts :exec
+UPDATE approval_attempts
+SET failures = 0, updated_at = $2
+WHERE phone = $1;
+
 -- name: GetApprovalByCode :one
 SELECT id, user_id, child_id, order_snapshot, reason, status, short_code, created_at, expires_at, decided_at
 FROM approvals

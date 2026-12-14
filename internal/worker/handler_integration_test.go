@@ -709,18 +709,87 @@ func TestWorker_UnknownSenderGetsOnePoliteReplyAndSkipsEngine(t *testing.T) {
 	require.Equal(t, 1, sender.count())
 	require.Equal(t, "+919812345678", sender.lastTo(),
 		"a bare webhook number must be sent back as E.164 so Meta does not prepend the country code")
+	require.Equal(t, "Namaste. Yeh Sahayak ka number hai. Aapka number kisi family account se juda nahi hai. Kripya apne family member se sampark karein.", sender.lastText())
+	require.NotContains(t, sender.lastText(), "9812345678", "the reply must not echo the phone number")
 	require.Equal(t, 0, processor.callCount(), "an unknown sender must never reach the engine")
 	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.UNKNOWN1")))
 
+	// The limiter row stores the canonical phone and the time of the one
+	// reply. It stores nothing else: no text, no account, no audio.
+	var storedPhone string
+	var lastReplied time.Time
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT phone, last_replied_at FROM unknown_senders").Scan(&storedPhone, &lastReplied))
+	require.Equal(t, "+919812345678", storedPhone)
+	require.True(t, lastReplied.Equal(now), "the row records when the one reply was claimed")
+	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM users WHERE phone = '+919812345678'"),
+		"replying to an unknown number must not create an account")
+
 	require.NoError(t, h.Process(ctx, textTask("wamid.UNKNOWN2", "hello again")))
-	require.Equal(t, 1, sender.count(), "the second message inside the window must be suppressed")
+	require.NoError(t, h.Process(ctx, textTask("wamid.UNKNOWN2B", "and again")))
+	require.Equal(t, 1, sender.count(), "messages inside the window must be suppressed")
 	require.Equal(t, 0, processor.callCount())
 	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.UNKNOWN2")))
+	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.UNKNOWN2B")))
+
+	var unchanged time.Time
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT last_replied_at FROM unknown_senders WHERE phone = '+919812345678'").Scan(&unchanged))
+	require.True(t, unchanged.Equal(lastReplied), "suppressed messages must not extend the window")
 
 	later := newHandler(now.Add(25 * time.Hour))
 	require.NoError(t, later.Process(ctx, textTask("wamid.UNKNOWN3", "hello after a day")))
 	require.Equal(t, 2, sender.count(), "a message after the window may receive one reply again")
 	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM unknown_senders"))
+}
+
+// The polite reply is a constant. It must not vary when the same verifier
+// reports an account that exists in another family and a phone that has no
+// account at all; otherwise an unknown sender could enumerate accounts.
+func TestWorker_UnknownSenderReplyIsIdenticalForSeededAndUnseededNumbers(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	const seededPhone = "+919800000161"
+	const unseededPhone = "+919811111161"
+	parentID := testutil.CreateUser(t, pool, "+919800000162", "parent")
+	childID := testutil.CreateUser(t, pool, seededPhone, "child")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')",
+		childID, parentID)
+	require.NoError(t, err)
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", seededPhone))
+	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", unseededPhone))
+
+	// The resolver is the trust boundary. This verifier reports both numbers
+	// as outside the family this worker serves; the handler must not try to
+	// enrich the reply with a second lookup.
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "ENGINE REACHED"}, nil
+	}}
+	sender := &fakeSender{}
+	h := newApprovalGuardHandler(pool,
+		fakeRoleResolver{err: identity.ErrUnknownSender},
+		processor, nil, sender, nil)
+
+	seededTask := textTask("wamid.SEEDED_ELSEWHERE", "hello")
+	seededTask.From = seededPhone
+	require.NoError(t, h.Process(ctx, seededTask))
+	seededReply := sender.lastText()
+
+	unseededTask := textTask("wamid.NEVER_SEEDED", "hello")
+	unseededTask.From = unseededPhone
+	require.NoError(t, h.Process(ctx, unseededTask))
+	unseededReply := sender.lastText()
+
+	require.Equal(t, seededReply, unseededReply,
+		"the unknown-sender reply must not reveal whether an account exists elsewhere")
+	require.Equal(t, 2, sender.count())
+	require.Equal(t, 0, processor.callCount())
+	require.Equal(t, 2, count(t, pool, "SELECT count(*) FROM unknown_senders"))
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", seededPhone))
+	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", unseededPhone))
 }
 
 // A child message goes to the approval handler, not the conversation engine.
