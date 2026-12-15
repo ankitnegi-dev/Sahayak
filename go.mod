@@ -1,6 +1,8 @@
 module github.com/ankitnegi-dev/Sahayak
 
-go 1.26.0
+go 1.26.12
+
+toolchain go1.26.12
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
