@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os/exec"
 	"strings"
 	"time"
@@ -110,8 +111,7 @@ func (f *FFmpeg) Convert(ctx context.Context, audio Audio, target TargetFormat) 
 	defer audio.Wipe()
 
 	if runErr != nil {
-		// exec.ErrNotFound wrapped: ffmpeg is not installed.
-		if errors.Is(runErr, exec.ErrNotFound) || strings.Contains(stderr.String(), "not recognized") {
+		if isFFmpegUnavailable(runErr, stderr.String()) {
 			return Audio{}, fmt.Errorf("%w: %v", ErrFFmpegUnavailable, runErr)
 		}
 
@@ -151,12 +151,23 @@ func CheckFFmpeg(ctx context.Context, binary string) error {
 
 	cmd := exec.CommandContext(cmdCtx, binary, "-version")
 	if err := cmd.Run(); err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
+		if isFFmpegUnavailable(err, "") {
 			return fmt.Errorf("%w: install ffmpeg and ensure it is on PATH", ErrFFmpegUnavailable)
 		}
 		return fmt.Errorf("asr: run ffmpeg -version: %w", err)
 	}
 	return nil
+}
+
+// isFFmpegUnavailable recognises every platform form of "the executable
+// cannot be run": exec.ErrNotFound on Windows, fs.ErrNotExist for a missing
+// path on Unix, and fs.ErrPermission for a file that exists but is not
+// executable. The stderr check keeps the older Windows shell message working.
+func isFFmpegUnavailable(err error, stderr string) bool {
+	return errors.Is(err, exec.ErrNotFound) ||
+		errors.Is(err, fs.ErrNotExist) ||
+		errors.Is(err, fs.ErrPermission) ||
+		strings.Contains(stderr, "not recognized")
 }
 
 // tail trims long process stderr so an error message stays readable.
