@@ -275,10 +275,40 @@ func TestIntegration_AuditLogRestrictedRole(t *testing.T) {
 	require.NoError(t, err, "sahayak_app should have INSERT on users")
 
 	// TRUNCATE should fail on every table.
-	for _, table := range []string{"users", "orders", "audit_log", "processed_messages"} {
+	for _, table := range []string{"users", "orders", "audit_log", "processed_messages", "conversation_turns"} {
 		_, err = appPool.Exec(ctx, "TRUNCATE TABLE "+table)
 		require.Error(t, err, "sahayak_app should not have TRUNCATE on %s", table)
 	}
+
+	// conversation_turns: the app may read, insert and update a turn while it
+	// is still replayable, but never delete it. Retention uses a separate
+	// maintenance role with DELETE.
+	for privilege, want := range map[string]bool{
+		"SELECT": true,
+		"INSERT": true,
+		"UPDATE": true,
+		"DELETE": false,
+	} {
+		var has bool
+		err = appPool.QueryRow(ctx,
+			"SELECT has_table_privilege('sahayak_app', 'conversation_turns', $1)", privilege).Scan(&has)
+		require.NoError(t, err)
+		require.Equal(t, want, has, "sahayak_app privilege %s on conversation_turns", privilege)
+	}
+
+	_, err = appPool.Exec(ctx,
+		"INSERT INTO conversation_turns (message_id, user_id, reply_text) VALUES ('wamid.APP_TURN', $1, 'pending')",
+		userID2)
+	require.NoError(t, err, "sahayak_app should have INSERT on conversation_turns")
+	_, err = appPool.Exec(ctx,
+		"UPDATE conversation_turns SET reply_text = 'updated' WHERE message_id = 'wamid.APP_TURN'")
+	require.NoError(t, err, "sahayak_app should have UPDATE on conversation_turns")
+	_, err = appPool.Exec(ctx,
+		"DELETE FROM conversation_turns WHERE message_id = 'wamid.APP_TURN'")
+	require.Error(t, err, "sahayak_app must not have DELETE on conversation_turns")
+	var turnDeleteErr *pgconn.PgError
+	require.True(t, errors.As(err, &turnDeleteErr))
+	require.Equal(t, "42501", turnDeleteErr.Code)
 
 	// audit_log: only SELECT and INSERT, no UPDATE or DELETE (already tested above).
 	// Verify INSERT on audit_log works (already tested above via the INSERT).
@@ -309,6 +339,83 @@ func TestIntegration_AuditLogRestrictedRole(t *testing.T) {
 		"SELECT EXISTS (SELECT 1 FROM information_schema.role_table_grants WHERE grantee = 'sahayak_app' AND table_name = 'audit_log' AND privilege_type = 'SELECT')").Scan(&hasSelect)
 	require.NoError(t, err)
 	require.True(t, hasSelect, "sahayak_app must have SELECT on audit_log")
+}
+
+// Marking a turn delivered is the point where the outbound reply is no longer
+// needed for replay. The database must clear it then, including for rows that
+// were already delivered when this rule was introduced.
+func TestIntegration_ConversationTurnReplyClearedOnDelivery(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := mustCreateUser(t, pool, "+919812345678", "parent")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO conversation_turns (message_id, user_id, reply_text) VALUES ('wamid.PENDING_TURN', $1, 'waiting reply')",
+		userID)
+	require.NoError(t, err)
+
+	var replyBefore string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT reply_text FROM conversation_turns WHERE message_id = 'wamid.PENDING_TURN'").Scan(&replyBefore))
+	require.Equal(t, "waiting reply", replyBefore,
+		"an undelivered turn must keep the reply available for replay")
+
+	_, err = pool.Exec(ctx,
+		"UPDATE conversation_turns SET delivered_at = now() WHERE message_id = 'wamid.PENDING_TURN'")
+	require.NoError(t, err)
+
+	var replyAfter string
+	var deliveredAt pgtype.Timestamptz
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT reply_text, delivered_at FROM conversation_turns WHERE message_id = 'wamid.PENDING_TURN'",
+	).Scan(&replyAfter, &deliveredAt))
+	require.True(t, deliveredAt.Valid)
+	require.Empty(t, replyAfter, "delivery must clear outbound reply text")
+
+	// A row that arrives already delivered, as a backfill or a maintenance
+	// repair would create, must not be able to reintroduce reply text.
+	_, err = pool.Exec(ctx,
+		"INSERT INTO conversation_turns (message_id, user_id, reply_text, delivered_at) VALUES ('wamid.OLD_TURN', $1, 'old reply', now() - interval '25 hours')",
+		userID)
+	require.NoError(t, err)
+	var oldReply string
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT reply_text FROM conversation_turns WHERE message_id = 'wamid.OLD_TURN'").Scan(&oldReply))
+	require.Empty(t, oldReply, "a delivered turn must never store reply text")
+}
+
+// Phase 9 retention may delete delivered turns after 24 hours, but must keep
+// undelivered markers and recent deliveries so crash replay still works.
+func TestIntegration_ConversationTurnRetentionDeletesOnlyOldDeliveredRows(t *testing.T) {
+	pool := testPool(t)
+	cleanDB(t, pool)
+	ctx := context.Background()
+
+	userID := mustCreateUser(t, pool, "+919812345678", "parent")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO conversation_turns (message_id, user_id, reply_text, delivered_at) VALUES "+
+			"('wamid.UNDELIVERED_TURN', $1, 'pending', NULL), "+
+			"('wamid.OLD_DELIVERED_TURN', $1, 'sent', now() - interval '25 hours'), "+
+			"('wamid.RECENT_DELIVERED_TURN', $1, 'sent', now() - interval '1 hour')",
+		userID)
+	require.NoError(t, err)
+
+	tag, err := pool.Exec(ctx,
+		"DELETE FROM conversation_turns WHERE delivered_at IS NOT NULL AND delivered_at < now() - interval '24 hours'")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tag.RowsAffected(), "retention should delete only the old delivered row")
+
+	for messageID, want := range map[string]int64{
+		"wamid.UNDELIVERED_TURN":      1,
+		"wamid.OLD_DELIVERED_TURN":    0,
+		"wamid.RECENT_DELIVERED_TURN": 1,
+	} {
+		var got int64
+		require.NoError(t, pool.QueryRow(ctx,
+			"SELECT count(*) FROM conversation_turns WHERE message_id = $1", messageID).Scan(&got))
+		require.Equal(t, want, got, "message %s after retention", messageID)
+	}
 }
 
 func TestIntegration_CheckConstraints(t *testing.T) {

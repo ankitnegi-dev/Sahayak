@@ -653,6 +653,17 @@ func TestWorker_RedeliveryAfterEngineCommitDoesNotRerunConversation(t *testing.T
 	require.Contains(t, committedReply, "book ho gaya")
 	require.Equal(t, 0, sender.count(), "the crashed worker must not have sent a reply")
 
+	// Until delivery, the marker must keep the reply so the redelivery can
+	// send exactly what the committed engine turn produced.
+	var undeliveredReply string
+	var undeliveredAt pgtype.Timestamptz
+	require.NoError(t, pool.QueryRow(ctx,
+		"SELECT reply_text, delivered_at FROM conversation_turns WHERE message_id = $1",
+		messageID).Scan(&undeliveredReply, &undeliveredAt))
+	require.Equal(t, committedReply, undeliveredReply,
+		"an undelivered turn must retain the reply for crash replay")
+	require.False(t, undeliveredAt.Valid, "the crashed worker must not have marked the turn delivered")
+
 	// The redelivery arrives after the crashed claim's lease. It must take over
 	// the same guard row and replay the stored reply.
 	_, err = pool.Exec(ctx,
@@ -688,8 +699,9 @@ func TestWorker_RedeliveryAfterEngineCommitDoesNotRerunConversation(t *testing.T
 	require.NoError(t, pool.QueryRow(ctx,
 		"SELECT reply_text, delivered_at FROM conversation_turns WHERE message_id = $1",
 		messageID).Scan(&storedReply, &deliveredAt))
-	require.Equal(t, committedReply, storedReply)
 	require.True(t, deliveredAt.Valid, "the replayed reply must be marked delivered")
+	require.Empty(t, storedReply,
+		"a delivered turn must not retain outbound reply text")
 }
 
 // An unknown number never reaches the engine and receives one polite reply per
