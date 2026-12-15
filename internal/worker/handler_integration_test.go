@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ankitnegi-dev/Sahayak/internal/app"
 	"github.com/ankitnegi-dev/Sahayak/internal/conversation"
 	"github.com/ankitnegi-dev/Sahayak/internal/identity"
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
@@ -25,6 +26,11 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+)
+
+const (
+	unknownSenderReplyText = "Namaste. Yeh Sahayak ka number hai. Aapka number kisi family account se juda nahi hai. Kripya apne family member se sampark karein."
+	childInvalidReplyText  = "Reply APPROVE <code> or DENY <code>. Example: APPROVE A1B2C3"
 )
 
 type fakeResolver map[string]string
@@ -48,6 +54,12 @@ func (r fakeRoleResolver) ResolveUser(context.Context, string) (string, string, 
 		return "", "", r.err
 	}
 	return r.userID, r.role, nil
+}
+
+type noApprovalDecisions struct{}
+
+func (noApprovalDecisions) DecideApprovalMessage(context.Context, string, string, string, bool) (conversation.Approval, error) {
+	return conversation.Approval{}, errors.New("approval decision must not be attempted")
 }
 
 type fakeSender struct {
@@ -709,7 +721,7 @@ func TestWorker_UnknownSenderGetsOnePoliteReplyAndSkipsEngine(t *testing.T) {
 	require.Equal(t, 1, sender.count())
 	require.Equal(t, "+919812345678", sender.lastTo(),
 		"a bare webhook number must be sent back as E.164 so Meta does not prepend the country code")
-	require.Equal(t, "Namaste. Yeh Sahayak ka number hai. Aapka number kisi family account se juda nahi hai. Kripya apne family member se sampark karein.", sender.lastText())
+	require.Equal(t, unknownSenderReplyText, sender.lastText())
 	require.NotContains(t, sender.lastText(), "9812345678", "the reply must not echo the phone number")
 	require.Equal(t, 0, processor.callCount(), "an unknown sender must never reach the engine")
 	require.Equal(t, "done", workerJobState(t, pool, jobs.MessageJobKey("wamid.UNKNOWN1")))
@@ -743,53 +755,88 @@ func TestWorker_UnknownSenderGetsOnePoliteReplyAndSkipsEngine(t *testing.T) {
 	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM unknown_senders"))
 }
 
-// The polite reply is a constant. It must not vary when the same verifier
-// reports an account that exists in another family and a phone that has no
-// account at all; otherwise an unknown sender could enumerate accounts.
+// A seeded phone whose family link is pending or revoked is outside the
+// family for routing purposes. It must get exactly the same reply as a phone
+// with no account, so the reply cannot be used to enumerate accounts.
 func TestWorker_UnknownSenderReplyIsIdenticalForSeededAndUnseededNumbers(t *testing.T) {
 	pool := testutil.Postgres(t)
 	testutil.CleanDB(t, pool)
 	ctx := context.Background()
 
-	const seededPhone = "+919800000161"
+	const pendingPhone = "+919800000161"
+	const revokedPhone = "+919800000163"
 	const unseededPhone = "+919811111161"
 	parentID := testutil.CreateUser(t, pool, "+919800000162", "parent")
-	childID := testutil.CreateUser(t, pool, seededPhone, "child")
+	pendingChildID := testutil.CreateUser(t, pool, pendingPhone, "child")
+	revokedChildID := testutil.CreateUser(t, pool, revokedPhone, "child")
 	_, err := pool.Exec(ctx,
-		"INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')",
-		childID, parentID)
+		"INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'pending'), ($3, $2, 'revoked')",
+		pendingChildID, parentID, revokedChildID)
 	require.NoError(t, err)
-	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", seededPhone))
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", pendingPhone))
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", revokedPhone))
 	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", unseededPhone))
 
-	// The resolver is the trust boundary. This verifier reports both numbers
-	// as outside the family this worker serves; the handler must not try to
-	// enrich the reply with a second lookup.
+	// Use the production resolver, not a fake: the fixture and the routing
+	// must agree, otherwise this test proves only what the fake was told.
 	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
 		return conversation.Reply{Text: "ENGINE REACHED"}, nil
 	}}
 	sender := &fakeSender{}
-	h := newApprovalGuardHandler(pool,
-		fakeRoleResolver{err: identity.ErrUnknownSender},
+	h := newApprovalGuardHandler(pool, app.NewPhoneResolver(store.NewStore(pool)),
 		processor, nil, sender, nil)
 
-	seededTask := textTask("wamid.SEEDED_ELSEWHERE", "hello")
-	seededTask.From = seededPhone
-	require.NoError(t, h.Process(ctx, seededTask))
-	seededReply := sender.lastText()
+	for _, tc := range []struct{ messageID, phone string }{
+		{"wamid.PENDING_CHILD", pendingPhone},
+		{"wamid.REVOKED_CHILD", revokedPhone},
+		{"wamid.NEVER_SEEDED", unseededPhone},
+	} {
+		task := textTask(tc.messageID, "hello")
+		task.From = tc.phone
+		require.NoError(t, h.Process(ctx, task))
+		require.Equal(t, unknownSenderReplyText, sender.lastText(), "phone %s", tc.phone)
+	}
 
-	unseededTask := textTask("wamid.NEVER_SEEDED", "hello")
-	unseededTask.From = unseededPhone
-	require.NoError(t, h.Process(ctx, unseededTask))
-	unseededReply := sender.lastText()
-
-	require.Equal(t, seededReply, unseededReply,
-		"the unknown-sender reply must not reveal whether an account exists elsewhere")
-	require.Equal(t, 2, sender.count())
+	require.Equal(t, 3, sender.count())
 	require.Equal(t, 0, processor.callCount())
-	require.Equal(t, 2, count(t, pool, "SELECT count(*) FROM unknown_senders"))
-	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", seededPhone))
+	require.Equal(t, 3, count(t, pool, "SELECT count(*) FROM unknown_senders"))
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", pendingPhone))
+	require.Equal(t, 1, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", revokedPhone))
 	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM users WHERE phone = $1", unseededPhone))
+}
+
+// A child with an active link is a known family member. It must be routed to
+// approval handling and never receive the unknown-sender reply, even when the
+// message is not an approval command.
+func TestWorker_ActiveChildNeverGetsUnknownSenderReply(t *testing.T) {
+	pool := testutil.Postgres(t)
+	testutil.CleanDB(t, pool)
+	ctx := context.Background()
+
+	const childPhone = "+919800000171"
+	parentID := testutil.CreateUser(t, pool, "+919800000172", "parent")
+	childID := testutil.CreateUser(t, pool, childPhone, "child")
+	_, err := pool.Exec(ctx,
+		"INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')",
+		childID, parentID)
+	require.NoError(t, err)
+
+	processor := &fakeProcessor{fn: func(context.Context, string, string) (conversation.Reply, error) {
+		return conversation.Reply{Text: "ENGINE REACHED"}, nil
+	}}
+	sender := &fakeSender{}
+	h := newApprovalGuardHandler(pool, app.NewPhoneResolver(store.NewStore(pool)),
+		processor, noApprovalDecisions{}, sender, nil)
+
+	task := textTask("wamid.ACTIVE_CHILD", "hello")
+	task.From = "919800000171" // Meta sends bare digits; the resolver canonicalises.
+	require.NoError(t, h.Process(ctx, task))
+
+	require.Equal(t, 1, sender.count())
+	require.Equal(t, childInvalidReplyText, sender.lastText())
+	require.NotEqual(t, unknownSenderReplyText, sender.lastText())
+	require.Equal(t, 0, processor.callCount())
+	require.Equal(t, 0, count(t, pool, "SELECT count(*) FROM unknown_senders WHERE phone = $1", childPhone))
 }
 
 // A child message goes to the approval handler, not the conversation engine.
@@ -852,7 +899,7 @@ func TestWorker_ChildMessageRoutesToApprovalHandler(t *testing.T) {
 	invalid.From = "919800000002"
 	require.NoError(t, h.Process(ctx, invalid))
 	require.Equal(t, 2, sender.count())
-	require.Equal(t, "Reply APPROVE <code> or DENY <code>. Example: APPROVE A1B2C3", sender.lastText())
+	require.Equal(t, childInvalidReplyText, sender.lastText())
 	require.Equal(t, 0, processor.callCount())
 }
 
