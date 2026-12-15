@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -32,6 +33,7 @@ import (
 	"github.com/ankitnegi-dev/Sahayak/internal/httpapi"
 	"github.com/ankitnegi-dev/Sahayak/internal/jobs"
 	"github.com/ankitnegi-dev/Sahayak/internal/llm"
+	"github.com/ankitnegi-dev/Sahayak/internal/logger"
 	"github.com/ankitnegi-dev/Sahayak/internal/notify"
 	"github.com/ankitnegi-dev/Sahayak/internal/outbox"
 	"github.com/ankitnegi-dev/Sahayak/internal/safety"
@@ -42,6 +44,7 @@ import (
 	"github.com/ankitnegi-dev/Sahayak/internal/whatsapp"
 	"github.com/ankitnegi-dev/Sahayak/internal/worker"
 	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -192,9 +195,124 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// lockedBuffer captures worker error logs from multiple goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// diagnosticRedactions are the values that must never appear in a timeout
+// report. The stored errors are already sanitised; this is defence in depth
+// for logs and for a future caller that forgets.
+var diagnosticRedactions = []string{
+	parentPhone, childPhone, parentWa, childWa,
+	testTranscript, testDestination, testMediaID,
+	graphToken, testASRKey, appSecret, verifyToken,
+}
+
+func redactDiagnostic(s string) string {
+	return jobs.SanitizeError(errors.New(s), diagnosticRedactions...)
+}
+
+// diagnostics reads only the operational columns that are safe to print:
+// status/counts/sanitised errors and audit action names. It never selects a
+// task payload or a reply text.
+type diagnostics struct {
+	pool *pgxpool.Pool
+	logs *lockedBuffer
+}
+
+func (d *diagnostics) report(ctx context.Context) []string {
+	var lines []string
+	add := func(format string, args ...any) {
+		lines = append(lines, redactDiagnostic(fmt.Sprintf(format, args...)))
+	}
+
+	outboxRows, err := d.pool.Query(ctx,
+		"SELECT status, attempts, last_error FROM message_outbox ORDER BY id DESC LIMIT 20")
+	if err != nil {
+		add("message_outbox query error: %v", err)
+	} else {
+		defer outboxRows.Close()
+		for outboxRows.Next() {
+			var status string
+			var attempts int32
+			var lastError pgtype.Text
+			if scanErr := outboxRows.Scan(&status, &attempts, &lastError); scanErr != nil {
+				add("message_outbox scan error: %v", scanErr)
+				break
+			}
+			add("message_outbox status=%s attempts=%d last_error=%q", status, attempts, lastError.String)
+		}
+		if rowsErr := outboxRows.Err(); rowsErr != nil {
+			add("message_outbox rows error: %v", rowsErr)
+		}
+	}
+
+	jobRows, err := d.pool.Query(ctx,
+		"SELECT state, attempts, last_error FROM worker_jobs ORDER BY updated_at DESC LIMIT 20")
+	if err != nil {
+		add("worker_jobs query error: %v", err)
+	} else {
+		defer jobRows.Close()
+		for jobRows.Next() {
+			var state string
+			var attempts int32
+			var lastError pgtype.Text
+			if scanErr := jobRows.Scan(&state, &attempts, &lastError); scanErr != nil {
+				add("worker_jobs scan error: %v", scanErr)
+				break
+			}
+			add("worker_jobs state=%s attempts=%d last_error=%q", state, attempts, lastError.String)
+		}
+		if rowsErr := jobRows.Err(); rowsErr != nil {
+			add("worker_jobs rows error: %v", rowsErr)
+		}
+	}
+
+	auditRows, err := d.pool.Query(ctx,
+		"SELECT action FROM audit_log ORDER BY id DESC LIMIT 20")
+	if err != nil {
+		add("audit_log query error: %v", err)
+	} else {
+		defer auditRows.Close()
+		for auditRows.Next() {
+			var action string
+			if scanErr := auditRows.Scan(&action); scanErr != nil {
+				add("audit_log scan error: %v", scanErr)
+				break
+			}
+			add("audit_log action=%s", action)
+		}
+		if rowsErr := auditRows.Err(); rowsErr != nil {
+			add("audit_log rows error: %v", rowsErr)
+		}
+	}
+
+	for _, line := range strings.Split(strings.TrimSpace(d.logs.String()), "\n") {
+		if line != "" {
+			add("worker log: %s", line)
+		}
+	}
+	return lines
+}
+
 // waitFor polls because the worker is a separate asynq process consuming from
 // Redis. It fails the test instead of skipping when the work never arrives.
-func waitFor(t *testing.T, what string, fn func() bool) {
+// The diagnostic report runs on timeout only; the polling deadline is fixed.
+func waitFor(t *testing.T, diag *diagnostics, what string, fn func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -202,6 +320,13 @@ func waitFor(t *testing.T, what string, fn func() bool) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if diag != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, line := range diag.report(ctx) {
+			t.Log(line)
+		}
 	}
 	t.Fatalf("timed out waiting for %s", what)
 }
@@ -297,6 +422,10 @@ func TestEndToEnd_WebhookVoiceApprovalBooking(t *testing.T) {
 	redisOpt := testutil.Redis(t)
 	ctx := context.Background()
 
+	workerLogs := &lockedBuffer{}
+	workerLog := logger.NewWithWriter(logger.Options{Environment: "production", Level: "error"}, workerLogs)
+	diag := &diagnostics{pool: pool, logs: workerLogs}
+
 	// Use the same seed command the README tells a developer to run. It
 	// creates the parent, the child, two saved places and the active link.
 	st := store.NewStore(pool)
@@ -374,7 +503,7 @@ func TestEndToEnd_WebhookVoiceApprovalBooking(t *testing.T) {
 		Approvals:     engine,
 		Voice:         pipeline,
 		VoiceFailures: engine,
-		Log:           discardLogger(),
+		Log:           workerLog,
 		JobLease:      time.Minute,
 		JobTimeout:    30 * time.Second,
 	})
@@ -387,7 +516,7 @@ func TestEndToEnd_WebhookVoiceApprovalBooking(t *testing.T) {
 		RetryMaxDelay:     100 * time.Millisecond,
 		ShutdownTimeout:   10 * time.Second,
 		TaskCheckInterval: 10 * time.Millisecond,
-		Log:               discardLogger(),
+		Log:               workerLog,
 	})
 	srv.Start()
 	t.Cleanup(func() {
@@ -397,7 +526,7 @@ func TestEndToEnd_WebhookVoiceApprovalBooking(t *testing.T) {
 
 	asynqClient := asynq.NewClient(redisOpt)
 	t.Cleanup(func() { require.NoError(t, asynqClient.Close()) })
-	relay := outbox.NewRelay(st, jobs.NewAsynqPublisher(asynqClient, 3), discardLogger())
+	relay := outbox.NewRelay(st, jobs.NewAsynqPublisher(asynqClient, 3), workerLog)
 
 	// pump publishes every pending outbox row, retrying until the database
 	// clock and the Go clock agree on "due".
@@ -432,7 +561,7 @@ func TestEndToEnd_WebhookVoiceApprovalBooking(t *testing.T) {
 	postWebhook(t, webhook.URL, messagePayload(t, "wamid.E2E_VOICE", parentWa, "audio", "", testMediaID))
 	pump()
 
-	waitFor(t, "the child to receive the approval request", func() bool {
+	waitFor(t, diag, "the child to receive the approval request", func() bool {
 		return graph.countTo(childPhone, "Approval needed") == 1
 	})
 	approvalTexts := graph.textsTo(childPhone)
@@ -445,7 +574,7 @@ func TestEndToEnd_WebhookVoiceApprovalBooking(t *testing.T) {
 	// may become visible just after the Graph call. Wait for the commit
 	// instead of assuming it.
 	code := approvalCodeFrom(t, approvalTexts[0])
-	waitFor(t, "the pending approval to commit", func() bool {
+	waitFor(t, diag, "the pending approval to commit", func() bool {
 		status, ok := readApprovalStatus(pool, code)
 		return ok && status == "pending"
 	})
@@ -456,13 +585,13 @@ func TestEndToEnd_WebhookVoiceApprovalBooking(t *testing.T) {
 	postWebhook(t, webhook.URL, messagePayload(t, "wamid.E2E_APPROVE", childWa, "text", "APPROVE "+code, ""))
 	pump()
 
-	waitFor(t, "the parent to be asked to confirm", func() bool {
+	waitFor(t, diag, "the parent to be asked to confirm", func() bool {
 		return graph.countTo(parentPhone, "Kya yeh sahi hai") == 1
 	})
-	waitFor(t, "the child acknowledgement", func() bool {
+	waitFor(t, diag, "the child acknowledgement", func() bool {
 		return graph.countTo(childPhone, testApprovalReply) == 1
 	})
-	waitFor(t, "the approval decision to commit", func() bool {
+	waitFor(t, diag, "the approval decision to commit", func() bool {
 		status, ok := readApprovalStatus(pool, code)
 		return ok && status == "approved"
 	})
@@ -473,7 +602,7 @@ func TestEndToEnd_WebhookVoiceApprovalBooking(t *testing.T) {
 	postWebhook(t, webhook.URL, messagePayload(t, "wamid.E2E_CONFIRM", parentWa, "text", "haan", ""))
 	pump()
 
-	waitFor(t, "the booking reply", func() bool {
+	waitFor(t, diag, "the booking reply", func() bool {
 		return graph.countTo(parentPhone, "book ho gaya") == 1
 	})
 	require.Equal(t, 1, countRows(t, pool, "SELECT count(*) FROM orders"))
@@ -548,4 +677,19 @@ func countRows(t *testing.T, pool *pgxpool.Pool, query string) int {
 	var n int
 	require.NoError(t, pool.QueryRow(context.Background(), query).Scan(&n))
 	return n
+}
+
+// A timeout report must never echo message text, phone numbers or tokens.
+// Stored errors are sanitised before they reach the database; this covers the
+// diagnostic formatter itself so a future caller cannot regress that.
+func TestDiagnostics_RedactsPrivateValues(t *testing.T) {
+	raw := fmt.Sprintf(
+		"worker log: send to %s (%s) failed for %q with token %s and secret %s",
+		parentPhone, childWa, testTranscript, graphToken, appSecret,
+	)
+	got := redactDiagnostic(raw)
+	for _, secret := range []string{parentPhone, childWa, testTranscript, graphToken, appSecret} {
+		require.NotContains(t, got, secret)
+	}
+	require.Contains(t, got, "[redacted]")
 }
