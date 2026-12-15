@@ -1488,3 +1488,59 @@ child is slowed, and every stored phone or text location has a named 24-hour
 deletion rule. The cost is that a replay after 24 hours is no longer possible,
 and that Phase 9 must provide a DELETE-capable maintenance job because the
 application role does not have that permission.
+
+## ADR-057: Linux CI parity and unknown children
+
+**Status:** Accepted
+
+**Context:** The deployment target is Linux, but development and the first
+local test runs happened on Windows. The first GitHub Actions run failed for
+two reasons that a Windows run could not show. A missing ffmpeg executable
+surfaced as `*fs.PathError` on Linux rather than `exec.ErrNotFound`, so the ASR
+package returned a generic conversion failure instead of
+`ErrFFmpegUnavailable`. Separately, the end-to-end test failed because the CI
+integration job did not install ffmpeg at all; the worker retried the task and
+asynq logged `Retry exhausted` without naming the cause. Local Windows tests
+passed in both cases.
+
+**Decision:**
+
+1. Linux is the authoritative test environment. Error handling must not depend
+   on Windows-only error values or stderr text. `isFFmpegUnavailable` maps
+   `exec.ErrNotFound`, `fs.ErrNotExist` and `fs.ErrPermission` to
+   `ErrFFmpegUnavailable` for both `CheckFFmpeg` and `Convert`. The existing
+   Windows `"not recognized"` check stays as a fallback.
+
+2. CI installs ffmpeg, prints `ffmpeg -version` before the tests, and checks
+   Postgres with `pg_isready -U postgres`. Action major versions are only
+   bumped when the run log asks for it. Integration tests keep
+   `-count=1 -tags integration -race -p 1` and Redis database 15.
+
+3. An end-to-end timeout prints operational state before failing: the latest
+   `message_outbox` rows (`status`, `attempts`, `last_error`), `worker_jobs`
+   rows (`state`, `attempts`, `last_error`), the last 20 `audit_log` actions,
+   and worker error logs. It never prints message text, phone numbers or
+   tokens. `last_error` is already sanitised; the diagnostic formatter redacts
+   the known fixtures again and has a test that proves it.
+
+4. `make test-linux` and `scripts/test-integration-linux.{ps1,sh}` run the full
+   integration suite inside `scripts/linux-test.Dockerfile` on `golang:1.26`
+   with ffmpeg and goose. The container reaches the compose services through
+   `host.docker.internal`, uses a `*_test` database, and uses Redis database
+   15. A passing Windows run is not parity evidence; the Linux output is.
+
+5. A child whose family links are all non-active, whether pending or revoked,
+   is treated as an unknown sender for now. The child receives the same
+   polite unknown-sender reply and is subject to the same rate limit as a
+   phone with no account. A child with an active link is routed to approval
+   handling and must never receive the unknown-sender reply; that is the key
+   regression test. Pending and revoked children may get different messages
+   later, but this ADR deliberately does not decide that.
+
+**Consequences:** Linux failures now reproduce locally and in CI with the same
+ffmpeg and database shape, and a timeout explains what the worker actually
+tried instead of only saying that the wait expired. The cost is that a green
+Windows run is no longer sufficient, and developers need Docker plus the
+compose services for `make test-linux`. The identity rule is intentionally
+coarse for this phase: a revoked child is not told that the link was revoked,
+which avoids leaking family state but leaves a clearer message as future work.
