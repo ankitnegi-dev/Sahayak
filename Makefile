@@ -1,7 +1,11 @@
 # ParentBot developer entry points.
 # Every target must work on a clean checkout with `make setup` run first.
 
+# The original targets are PowerShell recipes. Linux and macOS use the
+# portable default shell so the container-based targets work there too.
+ifeq ($(OS),Windows_NT)
 SHELL := powershell.exe
+endif
 .DEFAULT_GOAL := help
 
 BIN_DIR := bin
@@ -11,8 +15,13 @@ VERSION ?= dev
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: help
+ifeq ($(OS),Windows_NT)
 help: ## Show available targets
 	@Select-String -Path Makefile -Pattern '^[a-zA-Z_-]+:.*?## .*$$' | ForEach-Object { $$_.Line -replace ':.*?## ', '  ' } | Sort-Object
+else
+help: ## Show available targets
+	@grep -E '^[a-zA-Z_-]+:.*## ' Makefile | sed -E 's/:.*## /  /' | sort -u
+endif
 
 .PHONY: setup
 setup: ## Install Go dependencies
@@ -41,6 +50,15 @@ test: ## Run unit tests with race detector and coverage
 .PHONY: test-integration
 test-integration: ## Run integration tests against a real Postgres (database name must end in _test)
 	if (-not $$env:TEST_DATABASE_URL) { $$env:TEST_DATABASE_URL = "postgres://parentbot:parentbot@127.0.0.1:5432/parentbot_test?sslmode=disable" }; go test -tags integration -race -p 1 -timeout 300s ./internal/...
+
+.PHONY: test-linux
+ifeq ($(OS),Windows_NT)
+test-linux: ## Run the integration suite in the Linux parity container
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-integration-linux.ps1
+else
+test-linux: ## Run the integration suite in the Linux parity container
+	sh scripts/test-integration-linux.sh
+endif
 
 .PHONY: migrate-up
 migrate-up: ## Apply all pending migrations

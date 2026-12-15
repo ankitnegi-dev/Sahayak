@@ -419,6 +419,22 @@ make test               # unit tests only, no database needed
 For local development, start Postgres and set `DATABASE_URL` in `.env`. In CI,
 a service container provides Postgres.
 
+Linux is the deployment target, so a Windows-only pass is not full parity.
+Run the same suite in the CI container shape with:
+
+```bash
+make test-linux
+```
+
+On Windows the target calls `scripts/test-integration-linux.ps1`; Linux and
+macOS call `scripts/test-integration-linux.sh`. Both start the compose
+services, create `parentbot_test` when it is missing, apply migrations with
+goose, and run `go test -count=1 -tags integration -race -p 1 -timeout 600s
+./...` inside `scripts/linux-test.Dockerfile` with ffmpeg installed. The
+container reaches the compose services through `host.docker.internal` and only
+uses Redis database 15. Point `TEST_DATABASE_URL` at a different `*_test`
+database if needed; the scripts refuse any other name.
+
 ### Money is in paise
 
 All monetary amounts are stored as integers in paise (1 rupee = 100 paise).
