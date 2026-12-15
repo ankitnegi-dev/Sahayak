@@ -5,6 +5,7 @@ package store
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"sync"
 	"testing"
@@ -226,8 +227,17 @@ func TestIntegration_AuditLogRestrictedRole(t *testing.T) {
 		userID, userID).Scan(&auditID)
 	require.NoError(t, err)
 
-	// Connect as sahayak_app.
-	appPool, err := pgxpool.New(ctx, "postgres://sahayak_app:sahayak_app@127.0.0.1:5432/parentbot_test?sslmode=disable")
+	// Connect as sahayak_app using the same host and database as the test
+	// pool. A hardcoded 127.0.0.1 only works when the test runs on the host;
+	// inside the Linux parity container it would hit the container itself.
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://parentbot:parentbot@127.0.0.1:5432/parentbot_test?sslmode=disable"
+	}
+	appURL, err := url.Parse(dsn)
+	require.NoError(t, err)
+	appURL.User = url.UserPassword("sahayak_app", "sahayak_app")
+	appPool, err := pgxpool.New(ctx, appURL.String())
 	require.NoError(t, err)
 	defer appPool.Close()
 

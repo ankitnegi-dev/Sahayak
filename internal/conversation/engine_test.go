@@ -1109,7 +1109,7 @@ func TestApproval_RecheckAtBookingTime(t *testing.T) {
 	childID := testUser(t, pool, "+919876543210", map[string]string{})
 	pool.Exec(ctx, "INSERT INTO family_links (child_id, parent_id, status) VALUES ($1, $2, 'active')", childID, parentID)
 
-	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, &killSwitchSafety{}, &FakeNotifier{}, nil)
+	engine := NewEngine(store.NewStore(pool), llm.FakeExtractor{}, &FakeBooker{}, &killSwitchSafety{pool: pool}, &FakeNotifier{}, nil)
 
 	// Request with saved places -> safety allows.
 	engine.Handle(ctx, parentID, "ghar se mandir jaana hai")
@@ -1156,17 +1156,18 @@ func TestApproval_AuditRows(t *testing.T) {
 	require.GreaterOrEqual(t, count, 1, "approval_decided audit row should exist")
 }
 
-// killSwitchSafety checks the kill switch from the database.
-type killSwitchSafety struct{}
+// killSwitchSafety checks the kill switch through the test pool. It must not
+// open its own connection: a hardcoded host only works on the developer
+// machine and silently fails open inside the Linux parity container.
+type killSwitchSafety struct{ pool *pgxpool.Pool }
 
-func (killSwitchSafety) Check(ctx context.Context, req safety.SafetyRequest) safety.SafetyDecision {
-	// Check if kill switch is on for this user.
-	// We use the store directly, but since we don't have store access here,
-	// we'll just check the database.
-	pool, _ := pgxpool.New(ctx, "postgres://parentbot:parentbot@127.0.0.1:5432/parentbot_test?sslmode=disable")
-	defer pool.Close()
+func (k killSwitchSafety) Check(ctx context.Context, req safety.SafetyRequest) safety.SafetyDecision {
 	var ks bool
-	pool.QueryRow(ctx, "SELECT COALESCE((SELECT kill_switch FROM limits WHERE user_id = $1), false)", req.UserID).Scan(&ks)
+	if err := k.pool.QueryRow(ctx,
+		"SELECT COALESCE((SELECT kill_switch FROM limits WHERE user_id = $1), false)",
+		req.UserID).Scan(&ks); err != nil {
+		return safety.SafetyDecision{Type: safety.SafetyDeny, Reason: "kill_switch_unavailable"}
+	}
 	if ks {
 		return safety.SafetyDecision{Type: safety.SafetyDeny, Reason: "kill_switch"}
 	}
