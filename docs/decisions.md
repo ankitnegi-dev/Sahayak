@@ -1417,3 +1417,74 @@ Postgres, Redis, ffmpeg and real HTTP clients, because that is the point. It
 does not cover real Meta delivery, template approval, a real booking provider,
 the dashboard, or BSUID-only senders; phone-based identity remains the Phase 7a
 scope and BSUID support is a follow-up.
+
+## ADR-056: Approval abuse limits and the Phase 9 retention list
+
+**Status:** Accepted
+
+**Context:** A parent account and a child account are both verified by phone. A
+parent can know an approval code, and a child can guess codes. The worker also
+keeps a few small tables whose rows outlive the message that created them:
+`unknown_senders`, `approval_attempts`, `conversation_turns`, `approval_turns`
+and `voice_attempts`. Phase 7a needs an explicit inventory of where a phone
+number, message text or transcript can land, and a retention rule that does not
+depend on someone remembering.
+
+**Decision:**
+
+1. A verified parent's `APPROVE <code>` or `DENY <code>` reply is rejected in
+   the worker before the conversation engine. The fixed reply is
+   `Only a linked family member can approve a ride. Nothing was changed.` The
+   parent cannot turn the command into a new request or a correction.
+
+2. Wrong child approval codes are limited per verified sender phone: five
+   failures inside 15 minutes, the same lifetime as the approval. The first
+   five get the normal safe failure reply. Further attempts, including a
+   correct code, get
+   `Too many incorrect approval codes. Please wait 15 minutes and try again.`
+   until the window elapses. A successful decision resets the count. The
+   limiter is keyed on the resolver's phone, never on a user ID or text from
+   the message, and it does not reveal whether a code or account exists.
+
+3. The data inventory is:
+
+   | Table | Personal data stored | Not stored |
+   | --- | --- | --- |
+   | `unknown_senders` | `phone` (E.164), `last_replied_at` | message text, account link, audio |
+   | `approval_attempts` | `phone` (E.164), failure count, window and update timestamps | code, message text, transcript, audio |
+   | `conversation_turns` | `message_id` (Meta message ID), `user_id`, `reply_text` (outbound reply), delivery timestamp | inbound text, transcript, audio |
+   | `approval_turns` | `message_id`, decision status, delivery timestamp | phone, message text, transcript, audio |
+   | `voice_attempts` | `user_id`, attempt count, `updated_at` | phone, transcript, audio |
+
+   `users.phone` is the authoritative identity record and is not a turn.
+   `message_outbox.payload` still contains the task phone and text until the
+   ADR-050 retention job runs; that ADR already requires deletion of sent and
+   dead rows after 24 hours. `conversations.context` can contain pickup/drop
+   labels and request IDs, not a transcript. The voice pipeline (ADR-053) keeps
+   audio in memory only, and no table has a `bytea`, audio or transcript
+   column.
+
+4. Phase 9 adds these deletion jobs to the list in ADR-050:
+
+   - `unknown_senders` where `last_replied_at < now() - interval '24 hours'`
+   - `approval_attempts` where `updated_at < now() - interval '24 hours'`
+   - `conversation_turns` where `delivered_at IS NOT NULL AND delivered_at < now() - interval '24 hours'`
+   - `approval_turns` where `delivered_at IS NOT NULL AND delivered_at < now() - interval '24 hours'`
+   - `voice_attempts` where `updated_at < now() - interval '24 hours'`
+   - plus the ADR-050 `message_outbox`, `worker_jobs` and `booking_requests` jobs
+
+   The jobs run with a maintenance role that has DELETE. `sahayak_app` remains
+   SELECT/INSERT/UPDATE on these five tables and never gets DELETE. A turn is
+   only deleted after delivery, so a crash replay still has its marker for the
+   retention window.
+
+5. Retention is not part of the request path and must not run before the
+   24-hour window. Deleting a row earlier would forget a rate-limit claim or a
+   replay marker while it is still needed.
+
+**Consequences:** The service keeps only the minimum needed for idempotency,
+abuse limits and one-day investigation. A parent cannot approve, a guessing
+child is slowed, and every stored phone or text location has a named 24-hour
+deletion rule. The cost is that a replay after 24 hours is no longer possible,
+and that Phase 9 must provide a DELETE-capable maintenance job because the
+application role does not have that permission.

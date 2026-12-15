@@ -176,6 +176,37 @@ reaches the conversation engine.
 This is the full Phase 7a path: voice note, transcript, unsaved destination,
 child approval, parent confirmation, one order.
 
+#### First live test checklist
+
+- [ ] Copy `.env.example` to `.env` and set at least
+  `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`,
+  `WHATSAPP_VERIFY_TOKEN`, `ASR_PROVIDER=sarvam`, `SARVAM_API_KEY`,
+  `SEED_PARENT_PHONE`, `SEED_CHILD_PHONE`, `SEED_PICKUP_ADDRESS` and
+  `SEED_DROP_ADDRESS`. `WHATSAPP_APPROVAL_TEMPLATE_NAME` defaults to
+  `sahayak_approval_request`, `WHATSAPP_NOTICE_TEMPLATE_NAME` defaults to
+  `sahayak_notice`, and `WHATSAPP_TEMPLATE_LANGUAGE` defaults to `hi`; set them
+  explicitly if your Meta templates use other names or a language other than
+  `hi`.
+- [ ] Start Postgres and Redis with `make up`, apply migrations with
+  `make migrate-up`, and create the demo family with `go run ./cmd/seed`.
+- [ ] Start the API with `make run-api` and the worker with `make run-worker` in
+  separate terminals. Confirm `curl http://localhost:8080/healthz` returns
+  `{"status":"ok"}`.
+- [ ] Start `ngrok http 8080`. In the Meta App Dashboard, open
+  **WhatsApp > Configuration > Webhook > Edit**, set the callback URL to
+  `https://<ngrok-host>/webhook`, use the exact `WHATSAPP_VERIFY_TOKEN` value,
+  save, then subscribe to the **`messages`** field.
+- [ ] Create and get approval for both utility templates in
+  `WHATSAPP_TEMPLATE_LANGUAGE`: `sahayak_approval_request` (destination, code,
+  code) and `sahayak_notice` (notice text). The exact bodies are in
+  [WhatsApp templates](#whatsapp-templates).
+- [ ] Run the path: parent sends a voice note, child receives the code, child
+  replies `APPROVE <code>`, parent replies `haan`, parent receives one booking
+  reply. The child must have messaged the business at least once for a
+  free-form approval request, or Meta must deliver the approved
+  `sahayak_approval_request` template instead. The parent must also message
+  first to open the 24-hour service window for free-form replies.
+
 **1. Configure the app and the seed.** Copy `.env.example` to `.env` and fill in
 the WhatsApp and ASR values. The webhook is mounted only when
 `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET` and a database are configured, so
@@ -553,4 +584,6 @@ Parents are elderly users sharing location and voice data. The rules:
 - Redact phone numbers and addresses in logs. Enforced in the logger itself.
 - Never guess an address; ask.
 - Support a delete-my-data command (DPDP-style).
+- Delete the limiter and delivered-turn rows that can contain phone numbers or
+  reply text after 24 hours. See [ADR-056](docs/decisions.md).
 - Be open with family about exactly what is stored.
