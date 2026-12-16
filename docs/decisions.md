@@ -1544,3 +1544,50 @@ Windows run is no longer sufficient, and developers need Docker plus the
 compose services for `make test-linux`. The identity rule is intentionally
 coarse for this phase: a revoked child is not told that the link was revoked,
 which avoids leaking family state but leaves a clearer message as future work.
+
+---
+
+## ADR-058: Go patch pin and vulnerability scanning
+
+**Status:** Accepted
+
+**Context:** The `Vulnerability scan` CI job failed because `go.mod` still
+selected the initial Go 1.26.0 toolchain and the resolved OpenTelemetry modules
+included versions affected by GO-2026-6974 (an attribute-value length limit
+bypass in `otel/sdk` and `otel/trace`, fixed in v1.47.0). A dependency scan is
+only useful if the toolchain it runs is itself patched, and a one-off fix will
+drift again without scheduled scans and update PRs.
+
+**Decision:**
+
+1. Stay on the Go 1.26 line and pin its newest stable patch. The newest stable
+   1.26 release verified on `go.dev/dl` at the time of this change is
+   `go1.26.12`. `go.mod` declares `go 1.26.12`, and the Linux parity image uses
+   `golang:1.26.12`.
+
+2. `actions/setup-go` with `go-version-file: go.mod` reads the `go` directive,
+   not the `toolchain` directive. A `toolchain` line equal to the `go` line is
+   also removed by `go mod tidy`, so the `go` line is the single source of truth
+   for CI and the local checks. When testing locally on a machine whose default
+   Go is newer, set `GOTOOLCHAIN=go1.26.12` explicitly.
+
+3. Upgrade the affected OpenTelemetry modules to v1.48.0, the latest release
+   verified from the module proxy. Its `go.mod` still declares `go 1.26.0`, so
+   the upgrade does not raise the minimum Go version beyond the project's 1.26
+   line. Dependencies are upgraded, not removed or downgraded, to clear the
+   advisory.
+
+4. Keep the existing blocking `govulncheck` job in `ci.yml` unchanged: no
+   ignore list, no `-show` filter and no `|| true`. Add a separate weekly
+   scheduled workflow with manual dispatch for out-of-band runs. It has only
+   `contents: read`, runs on the repository's default branch, and fails on any
+   finding. Dependabot proposes grouped weekly updates for Go modules and
+   GitHub Actions, with at most five open PRs per ecosystem.
+
+**Consequences:** CI and the local parity image run the same patched Go
+toolchain, and a new Go patch release must be adopted deliberately by editing
+the `go` line and the parity image together. Scheduled scanning catches new
+advisories between dependency changes, while Dependabot keeps routine updates
+visible without auto-merging them. The cost is one weekly scan run and periodic
+manual patch bumps; a newer Go on a developer's PATH is not silently used for
+verification unless they select it.
